@@ -245,7 +245,9 @@ func endedAt(it Item, now time.Time) time.Time {
 // condition that the item is still IDLE at the epoch and lastActivityAt it
 // read, idleSince is at least grace old, no hold exists, no live lease
 // exists, and none of the creator marks it read (each older than
-// Options.MarkBound, or it refuses) has been refreshed since.
+// Options.MarkBound, or it refuses) has been refreshed since. That last it
+// checks mark by mark for up to 32 marks; past that, by the lastActivityAt
+// every refresh stamps.
 //
 // After a successful Claim the caller must re-read its activity signals; if
 // any is live it calls Lease.Release. Otherwise it deletes, calling

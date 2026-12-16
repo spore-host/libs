@@ -112,24 +112,56 @@ func laEqual(t time.Time, nm map[string]string, vals map[string]types.AttributeV
 	return "#lastActivityAt = :xlast"
 }
 
+// markClauseCap is the most creator marks a claim or idle write checks one
+// by one in its condition (noLiveMarks). Each check adds some 30 bytes to
+// the condition, and DynamoDB rejects a condition expression over 4 KB with
+// a ValidationException, not a refusal: the write just fails. An item can
+// hold any number of marks (a few hundred creators that mark one scope and
+// crash), and the idle Observe is the write that removes dead ones, so an
+// unbounded check would leave such an item in use for good.
+//
+// Past the cap, none of the marks is checked one by one: the write rests on
+// the epoch and lastActivityAt pins, as every write did before libs#96, and
+// each write still refuses on its read any mark that is live then. Every
+// Mark bumps the epoch, and every RefreshMark and MarkDone stamps
+// lastActivityAt, so what the pins miss is only a refresh between the read
+// and the write whose stamp is the very millisecond the writer read; and a
+// creator whose mark such a write removed, or whose scope it claimed, finds
+// out at its next RefreshMark (false) and stops. 32 checks keep each write's
+// condition and update together under 1.5 KB, against DynamoDB's 4 KB for
+// either.
+const markClauseCap = 32
+
 // noLiveMarks is the condition that none of the marks judged on it (the item
 // as read) is live at now by markBound, and, with pulse, that its MarkActive
 // pulse is not: checked on the item as the write finds it, so a claim does
 // not rest on the lastActivityAt pin alone, which misses a refresh stamped
 // in the millisecond judged (libs#96). A mark added since is an activation,
 // which the epoch condition refuses. A mark with no readable time, which no
-// writer of this package stores, is left to the pin. "" when there is
+// writer of this package stores, is left to the pin, and so is every mark
+// of an item with more than markClauseCap timed ones. "" when there is
 // nothing to check.
+//
+// Its size is bounded whatever the item holds: at most markClauseCap mark
+// clauses and the pulse's, with placeholders #mk0 to #mk31. The mark tokens
+// go in ExpressionAttributeNames as values, which DynamoDB bounds only in
+// total (2 MB), and an item (400 KB) bounds them below that.
 func noLiveMarks(it Item, now time.Time, markBound time.Duration, pulse bool, nm map[string]string, vals map[string]types.AttributeValue) string {
 	var c []string
 	if pulse {
 		nm["#pulseAt"] = attrPulseAt
 		c = append(c, "NOT (#pulseAt > :markCut)")
 	}
-	for i, m := range it.Marks {
-		if m.At.IsZero() {
-			continue
+	var timed []MarkInfo
+	for _, m := range it.Marks {
+		if !m.At.IsZero() {
+			timed = append(timed, m)
 		}
+	}
+	if len(timed) > markClauseCap {
+		timed = nil
+	}
+	for i, m := range timed {
 		k := "#mk" + strconv.Itoa(i)
 		nm["#marks"], nm[k] = attrMarks, m.Token
 		c = append(c, "NOT (#marks."+k+" > :markCut)")
@@ -433,13 +465,15 @@ func (c *Client) changedOrInUse(e Expect, old map[string]types.AttributeValue) e
 //
 // The write's condition is e (an activation since, of any version, bumps
 // the epoch), no hold or live lease, and none of the marks read, nor the
-// pulse, live at the write (noLiveMarks). With a grace it also requires the
-// stored idleSince to be at least grace old, a bound every activation of
-// every version resets: so a claim with the caller's own grace refuses
-// within a grace of any creator's activation, stamped or not, whatever the
-// caller judged. A caller that judged the item with IdleSince may pass grace
-// 0, and must, after recording the item idle itself (SetIdleIfUnchanged
-// sets idleSince now): its judgment is then the grace.
+// pulse, live at the write (noLiveMarks: mark by mark for up to 32 marks;
+// past that, the lastActivityAt every refresh stamps, which e pins). With a
+// grace it also requires the stored idleSince to be at least grace old, a
+// bound every activation of every version resets: so a claim with the
+// caller's own grace refuses within a grace of any creator's activation,
+// stamped or not, whatever the caller judged. A caller that judged the item
+// with IdleSince may pass grace 0, and must, after recording the item idle
+// itself (SetIdleIfUnchanged sets idleSince now): its judgment is then the
+// grace.
 func (c *Client) ClaimIfUnchanged(ctx context.Context, tool tags.Tool, scope string, grace time.Duration, e Expect) (*Lease, error) {
 	if grace < 0 {
 		return nil, errors.New("lifecycle: negative grace")
