@@ -338,7 +338,11 @@ func runSim(t *testing.T, cfg simConfig, seed int64) *model {
 			DynamoDB: func(string) (lifecycle.API, error) { return f, nil },
 			Owner:    owner,
 			Now:      s.clock,
-			Rand:     rand.New(rand.NewSource(seed*100 + int64(id))),
+			// The creators here are MarkActive pulses: a bound under the
+			// grace lets a claim follow one a grace later, as it does with
+			// the real defaults (a 1 h bound, a grace of hours).
+			MarkBound: time.Minute,
+			Rand:      rand.New(rand.NewSource(seed*100 + int64(id))),
 			Sleep: func(ctx context.Context, d time.Duration) error {
 				if d == lifecycle.DefaultPollInterval {
 					m.count("creator-waited")

@@ -244,10 +244,17 @@ func endedAt(it Item, now time.Time) time.Time {
 // idle for at least grace. It sets state=TEARDOWN and a fresh lease, on
 // condition that the item is still IDLE at the epoch and lastActivityAt it
 // read, idleSince is at least grace old, no hold exists, no live lease
-// exists, and none of the creator marks it read (each older than
+// exists, no MarkActive younger than Options.MarkBound is on it (InUse; with
+// a grace of at least the bound, the idleSince condition refuses one
+// anyway), and none of the creator marks it read (each older than
 // Options.MarkBound, or it refuses) has been refreshed since. That last it
 // checks mark by mark for up to 32 marks; past that, by the lastActivityAt
 // every refresh stamps.
+//
+// The grace runs from the stored idleSince, which the first idle Observe
+// (or SetIdleIfUnchanged) since the last activation sets: a scope can be
+// claimed a grace after it was first recorded idle, however long before
+// that its creators ended.
 //
 // After a successful Claim the caller must re-read its activity signals; if
 // any is live it calls Lease.Release. Otherwise it deletes, calling
@@ -286,6 +293,12 @@ func (c *Client) Claim(ctx context.Context, tool tags.Tool, scope string, grace 
 		return nil, refuse("state is " + string(it.State))
 	case it.IdleFor(now) < grace:
 		return nil, refuse(fmt.Sprintf("idle for %s of %s", it.IdleFor(now).Round(time.Second), grace))
+	case !it.PulseAt.IsZero() && now.Sub(it.PulseAt) < c.o.MarkBound:
+		// In use (InUse), as ClaimIfUnchanged and SetIdleIfUnchanged refuse
+		// it. A grace of at least the bound refuses it anyway (an idle
+		// Observe after a MarkActive sets idleSince no earlier); a shorter
+		// one would not.
+		return nil, refuse("a creator marked it active within the mark bound")
 	}
 	token, err := c.newToken()
 	if err != nil {
@@ -310,7 +323,7 @@ func (c *Client) Claim(ctx context.Context, tool tags.Tool, scope string, grace 
 	}
 	nm := names(attrState, attrLease, attrEpoch, attrIdleSince, attrHolds, attrHeartbeat, attrIncomplete)
 	cond := "#state = :idle AND " + epochCond(it.Epoch, vals) + " AND " + laEqual(it.LastActivityAt, nm, vals) +
-		" AND #idleSince <= :cutoff AND attribute_not_exists(#holds) AND " + noLiveLease + noLiveMarks(it, now, c.o.MarkBound, false, nm, vals)
+		" AND #idleSince <= :cutoff AND attribute_not_exists(#holds) AND " + noLiveLease + noLiveMarks(it, now, c.o.MarkBound, true, nm, vals)
 	_, err = a.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 		TableName:                 aws.String(TableName),
 		Key:                       keyOf(key),

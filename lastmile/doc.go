@@ -32,14 +32,17 @@
 // accepted, so that SPORE_LASTMILE=reap is not an error, but runs as report
 // mode with a warning until libs#79 flips it. Result.Did is always empty.
 //
-// Report mode never calls Observe. It judges a tool with no backstop by
-// lifecycle's InUse and IdleSince, as every reader does: an item is in use
-// while a lease, a hold, a creator's live mark or a MarkActive younger than
-// the mark bound is on it (whatever its state says), and once its creators
-// have ended (MarkDone, a MarkActive past the bound, a mark that aged out)
-// it is idle from then, whether or not anything recorded it IDLE. Only an
-// item with no time at all (none yet, with resources in the footprint) has
-// not started its grace, which Observe would start.
+// Report mode never calls Observe. For a tool with no backstop it reports
+// what reap mode's writes would do with the item as it is (an idle Observe,
+// then Claim with the grace), and so never a teardown that Claim would
+// refuse. An item with a hold, a creator's live mark or a MarkActive younger
+// than the mark bound is in use, whatever its state says (lifecycle InUse):
+// the idle Observe records nothing over a live mark, and Claim refuses all
+// three. Otherwise the grace runs from the idleSince stored in the item,
+// which the idle Observe keeps and Claim measures; an item with none (an
+// ACTIVE item, however long ago its creators ended, or none at all, with
+// resources in the footprint) has not started its grace, which Observe would
+// start now.
 //
 // libs#79 has to settle two things report mode leaves open.
 // lifecycle.Client.Claim refuses an item in state TEARDOWN, so a stale

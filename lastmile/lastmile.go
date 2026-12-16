@@ -479,11 +479,8 @@ func (r *runner) scope(ctx context.Context, sc string, all []string) {
 
 // idle is the idle check of a tool with no backstop, in report mode: what
 // Observe and Claim would do, worked out from Get and the tool's Activity.
-// The item is judged as every reader judges it, by lifecycle's InUse and
-// IdleSince (the Client's, on its clock and mark bound): a live mark or a
-// MarkActive younger than the bound is in use whatever the state says, and
-// an item whose creators have all ended is idle from then, whether or not
-// anything recorded it IDLE.
+// It reports what their writes would do with the item as it is, and so
+// never a teardown that Claim would refuse.
 func (r *runner) idle(ctx context.Context, sc string, it lifecycle.Item, exists bool) {
 	o := &r.o
 	key := lifecycle.ItemKey(o.Tool, sc)
@@ -504,13 +501,20 @@ func (r *runner) idle(ctx context.Context, sc string, it lifecycle.Item, exists 
 		r.note("%s: active; nothing to tear down", key)
 		return
 	}
+	// What reap mode would do (libs#79): an idle Observe, then Claim with
+	// the grace. The idle Observe records nothing over a creator's live
+	// mark, and Claim refuses one, and a MarkActive younger than the mark
+	// bound. Otherwise Observe leaves the item IDLE with the idleSince
+	// stored in it, or with one of now when it has none (an ACTIVE item,
+	// however long ago its creators ended, or no item), and Claim measures
+	// the grace from that.
 	var idleSince time.Time
 	if exists {
-		if why := whyInUse(o.Lifecycle, it); why != "" {
+		if why := inUseBy(o.Lifecycle, it); why != "" {
 			r.note("%s: in use: %s; nothing to tear down", key, why)
 			return
 		}
-		idleSince = o.Lifecycle.IdleSince(it, 0)
+		idleSince = it.IdleSince
 	}
 	if idleSince.IsZero() {
 		if !exists && len(r.scopeResources(ctx, sc)) == 0 {
@@ -535,13 +539,10 @@ func (r *runner) idle(ctx context.Context, sc string, it lifecycle.Item, exists 
 	r.plan(ctx, sc, r.scopeResources(ctx, sc))
 }
 
-// whyInUse says why the item is in use (lifecycle InUse, with the Client's
-// mark bound), or "" when it is not. idle calls it only for an item with no
-// hold and no live lease, which scope and idle report first.
-func whyInUse(lc *lifecycle.Client, it lifecycle.Item) string {
-	if !lc.InUse(it, 0) {
-		return ""
-	}
+// inUseBy describes a creator's mark or MarkActive on the item that is live
+// by the Client's mark bound (lifecycle InUse), which the idle Observe or
+// Claim refuses, or is "" when none is.
+func inUseBy(lc *lifecycle.Client, it lifecycle.Item) string {
 	at := func(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 	for _, m := range it.Marks {
 		switch {
@@ -555,7 +556,7 @@ func whyInUse(lc *lifecycle.Client, it lifecycle.Item) string {
 	if lc.InUse(lifecycle.Item{PulseAt: it.PulseAt}, 0) {
 		return "a creator marked it active at " + at(it.PulseAt)
 	}
-	return "it is ACTIVE from an older client, which records no time to age it by (an idle Observe ends it)"
+	return ""
 }
 
 // table reports an empty lifecycle table in the scope's region, once per

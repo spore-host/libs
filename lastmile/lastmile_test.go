@@ -658,9 +658,7 @@ func TestIdleCheck(t *testing.T) {
 			if _, _, err := w.backend.Observe(ctx, tags.ToolSpawn, west, false); err != nil {
 				t.Fatal(err)
 			}
-			// The MarkActive keeps it in use for the mark bound (lifecycle
-			// InUse); it is idle from then.
-			w.advance(lifecycle.DefaultMarkBound + idleFor)
+			w.advance(idleFor)
 		}
 		return w
 	}
@@ -692,13 +690,14 @@ func TestIdleCheck(t *testing.T) {
 			t.Errorf("would %v, notes %v", r.WouldDo, r.Notes)
 		}
 	})
-	t.Run("never recorded idle, its creator long done", func(t *testing.T) {
-		// Its MarkActive aged out a grace ago: idle from then, by the
-		// readers' timed rules, though nothing recorded it IDLE.
+	t.Run("never observed idle, its creator long done", func(t *testing.T) {
+		// Readers date it idle from its MarkActive plus the bound, a grace
+		// ago, but nothing recorded it IDLE: reap's Observe would now, and
+		// Claim would refuse it for a grace from then.
 		w := setup(t, 0)
 		w.advance(lifecycle.DefaultMarkBound + grace + time.Hour)
 		r := lastmile.Run(ctx, w.opts(visible(false, nil)))
-		if k := kinds(r.WouldDo); !reflect.DeepEqual(k[lastmile.KindIdleTeardown], []string{idleKey}) {
+		if len(r.WouldDo) != 0 || !has(r.Notes, idleKey+": idle; Observe would start the 24h0m0s grace now") {
 			t.Errorf("would %v, notes %v", r.WouldDo, r.Notes)
 		}
 	})
@@ -757,11 +756,12 @@ func TestIdleCheck(t *testing.T) {
 	})
 }
 
-// TestIdleCheckTimedRules (libs#96, 4): the idle check judges by lifecycle's
-// InUse and IdleSince, not by the state and the stored idleSince: a
-// creator's live mark or MarkActive on an IDLE item is in use, and so is an
-// older client's ACTIVE, which records no time.
-func TestIdleCheckTimedRules(t *testing.T) {
+// TestIdleCheckInUse (libs#96, 4): a creator's live mark or MarkActive (by
+// lifecycle InUse, with the Client's mark bound) keeps an item from
+// teardown whatever its state and however short the grace, as Claim
+// refuses it; an older client's ACTIVE, which records no time, the idle
+// Observe would record IDLE now.
+func TestIdleCheckInUse(t *testing.T) {
 	short := 30 * time.Minute // a grace shorter than the mark bound
 	visible := func(o *lastmile.Options) {
 		o.Tool = tags.ToolSpawn
@@ -816,7 +816,7 @@ func TestIdleCheckTimedRules(t *testing.T) {
 				t.Fatal(err)
 			}
 			w.advance(2 * lifecycle.DefaultMarkBound)
-		}, "in use: it is ACTIVE from an older client"},
+		}, "idle; Observe would start the 30m0s grace now"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -867,15 +867,175 @@ func TestLockIsNotATeardown(t *testing.T) {
 	if len(k[lastmile.KindResumeTeardown]) != 0 || !has(r.Notes, "went stale") || !has(r.Notes, "nothing to resume") {
 		t.Errorf("a stale lock: would %v, notes %v", r.WouldDo, r.Notes)
 	}
-	// The lock's heartbeat counts until it went stale (lifecycle IdleSince),
-	// so the idle check, which ran, starts the grace again from then.
-	if !has(r.Notes, lifecycle.ItemKey(tool, west)+": idle for 1m0s of the 24h0m0s grace") {
+	// The idle check ran: reap's Observe would take the stale lock off and
+	// record the ACTIVE item IDLE now.
+	if !has(r.Notes, lifecycle.ItemKey(tool, west)+": idle; Observe would start the 24h0m0s grace now") {
 		t.Errorf("the idle check after a stale lock: would %v, notes %v", r.WouldDo, r.Notes)
 	}
 	w.advance(time.Minute)
 	r = lastmile.Run(ctx, w.opts(func(o *lastmile.Options) { o.MinInterval = time.Minute }))
 	if !has(r.Notes, "nothing to resume; idle check skipped") {
 		t.Errorf("a stale lock, FullVisibility false: notes %v", r.Notes)
+	}
+}
+
+// TestReportAgreesWithReap (libs#97 review): report mode reports an idle
+// teardown exactly when reap mode's writes on the same state would claim
+// (libs#79: an idle Observe, then Claim, or ClaimIfUnchanged with the item
+// as Observe left it, with the grace), and never one they would refuse.
+func TestReportAgreesWithReap(t *testing.T) {
+	short := 20 * time.Minute // a grace under the mark bound
+	sp, key := tags.ToolSpawn, lifecycle.ItemKey(tags.ToolSpawn, west)
+	must := func(t *testing.T, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe := func(t *testing.T, w *world) {
+		t.Helper()
+		_, _, err := w.backend.Observe(ctx, sp, west, false)
+		must(t, err)
+	}
+	// raw rewrites the item as an older client left it.
+	raw := func(t *testing.T, w *world, set map[string]types.AttributeValue) {
+		t.Helper()
+		it := w.fakes[west].Item(lifecycle.TableName, key)
+		for k, v := range set {
+			it[k] = v
+		}
+		must(t, w.fakes[west].PutRaw(lifecycle.TableName, it))
+	}
+	lock := func(t *testing.T, w *world) {
+		t.Helper()
+		it, ok, err := w.backend.Get(ctx, sp, west)
+		must(t, err)
+		_, err = w.backend.LockIfUnchanged(ctx, sp, west, lifecycle.ExpectOf(it, ok))
+		must(t, err)
+		w.advance(lifecycle.DefaultStaleAfter + time.Minute) // its holder died
+	}
+	cases := []struct {
+		name   string
+		grace  time.Duration
+		make   func(t *testing.T, w *world)
+		claims bool
+	}{
+		{"no item", grace, func(*testing.T, *world) {}, false},
+		{"ACTIVE, its MarkActive past the bound a grace ago", grace, func(t *testing.T, w *world) {
+			must(t, w.backend.MarkActive(ctx, sp, west))
+			w.advance(lifecycle.DefaultMarkBound + grace + time.Hour)
+		}, false},
+		{"ACTIVE, its creator's mark ended a grace ago", grace, func(t *testing.T, w *world) {
+			tok, err := w.backend.Mark(ctx, sp, west)
+			must(t, err)
+			_, err = w.backend.MarkDone(ctx, sp, west, tok)
+			must(t, err)
+			w.advance(grace + time.Hour)
+		}, false},
+		{"an older client's ACTIVE", grace, func(t *testing.T, w *world) {
+			must(t, w.backend.MarkActive(ctx, sp, west))
+			raw(t, w, map[string]types.AttributeValue{"epoch": &types.AttributeValueMemberN{Value: "2"}}) // a v0.55.0 MarkActive since
+			w.advance(lifecycle.DefaultMarkBound + grace + time.Hour)
+		}, false},
+		{"IDLE inside the grace", grace, func(t *testing.T, w *world) {
+			must(t, w.backend.MarkActive(ctx, sp, west))
+			w.advance(2 * time.Hour)
+			observe(t, w)
+			w.advance(10 * time.Hour)
+		}, false},
+		{"IDLE past the grace", grace, func(t *testing.T, w *world) {
+			must(t, w.backend.MarkActive(ctx, sp, west))
+			w.advance(2 * time.Hour)
+			observe(t, w)
+			w.advance(grace + time.Hour)
+		}, true},
+		{"IDLE past the grace, an older backstop's dead mark on it", grace, func(t *testing.T, w *world) {
+			_, err := w.backend.Mark(ctx, sp, west)
+			must(t, err)
+			raw(t, w, map[string]types.AttributeValue{"state": sv("IDLE"), "idleSince": sv("2026-11-16T12:00:00.000Z")}) // a v0.55.0 idle Observe
+			w.advance(grace + 2*time.Hour)
+		}, true},
+		{"IDLE past the grace, a creator's live mark on it", short, func(t *testing.T, w *world) {
+			_, err := w.backend.Mark(ctx, sp, west)
+			must(t, err)
+			raw(t, w, map[string]types.AttributeValue{"state": sv("IDLE"), "idleSince": sv("2026-11-16T12:00:00.000Z")})
+			w.advance(30 * time.Minute)
+		}, false},
+		{"a stale lock on an IDLE item past the grace", grace, func(t *testing.T, w *world) {
+			must(t, w.backend.MarkActive(ctx, sp, west))
+			w.advance(2 * time.Hour)
+			observe(t, w)
+			w.advance(grace + time.Hour)
+			lock(t, w)
+		}, true},
+		{"a stale lock on an ACTIVE item", grace, func(t *testing.T, w *world) {
+			must(t, w.backend.MarkActive(ctx, sp, west))
+			w.advance(lifecycle.DefaultMarkBound + grace)
+			lock(t, w)
+		}, false},
+		{"a live pulse on an IDLE item", grace, func(t *testing.T, w *world) {
+			must(t, w.backend.MarkActive(ctx, sp, west))
+			observe(t, w)
+			w.advance(30 * time.Minute)
+		}, false},
+		{"a live pulse on an IDLE item, a grace under the bound", short, func(t *testing.T, w *world) {
+			must(t, w.backend.MarkActive(ctx, sp, west))
+			observe(t, w)
+			w.advance(30 * time.Minute)
+		}, false},
+		{"a pulse past the bound on an IDLE item, a grace under it", short, func(t *testing.T, w *world) {
+			must(t, w.backend.MarkActive(ctx, sp, west))
+			observe(t, w)
+			w.advance(lifecycle.DefaultMarkBound + 10*time.Minute)
+		}, true},
+	}
+	reaps := []struct {
+		name  string
+		claim func(w *world, grace time.Duration) error
+	}{
+		{"Claim", func(w *world, g time.Duration) error {
+			_, err := w.lc.Claim(ctx, sp, west, g)
+			return err
+		}},
+		{"ClaimIfUnchanged", func(w *world, g time.Duration) error {
+			it, ok, err := w.lc.Get(ctx, sp, west)
+			if err != nil {
+				return err
+			}
+			_, err = w.lc.ClaimIfUnchanged(ctx, sp, west, g, lifecycle.ExpectOf(it, ok))
+			return err
+		}},
+	}
+	for _, c := range cases {
+		for _, rp := range reaps {
+			t.Run(c.name+", "+rp.name, func(t *testing.T) {
+				w := newWorld(t)
+				w.report = footprint.NewReport(sp, account, t0)
+				r := res("arn:aws:ec2:us-west-2:123456789012:security-group/sg-1", "AWS::EC2::SecurityGroup", west, "spawn-sg", footprint.OwnershipTagged, footprint.ClassResidue)
+				r.Tags = tags.For(sp, west, t0, "")
+				w.report.Resources = []footprint.Resource{r}
+				c.make(t, w)
+
+				rep := lastmile.Run(ctx, w.opts(func(o *lastmile.Options) {
+					o.Tool, o.FullVisibility, o.Grace = sp, true, c.grace
+					o.Activity = func(context.Context, string) (bool, error) { return false, nil }
+					o.Patterns = []footprint.NamePattern{footprint.MustPattern("", "spawn-.*")}
+				}))
+				reported := reflect.DeepEqual(kinds(rep.WouldDo)[lastmile.KindIdleTeardown], []string{key})
+
+				// The reap: an idle Observe (it sees no activity), then the claim.
+				if _, _, err := w.lc.Observe(ctx, sp, west, false); err != nil {
+					t.Fatal(err)
+				}
+				err := rp.claim(w, c.grace)
+				if err != nil && !errors.Is(err, lifecycle.ErrNotClaimable) {
+					t.Fatal(err)
+				}
+				if claimed := err == nil; reported != claimed || claimed != c.claims {
+					t.Errorf("report would claim: %v (notes %v); %s after Observe claimed: %v (%v); want %v", reported, rep.Notes, rp.name, claimed, err, c.claims)
+				}
+			})
+		}
 	}
 }
 
