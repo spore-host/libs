@@ -699,3 +699,78 @@ func TestTransactWriteItems(t *testing.T) {
 		}
 	}
 }
+
+// TestExpressionLimits: an expression past DynamoDB's size limits is a
+// ValidationException, as in AWS, and writes nothing (libs#96 review: a
+// condition that grew with an item's marks failed only in AWS).
+func TestExpressionLimits(t *testing.T) {
+	f := New()
+	newTable(t, f)
+	if err := f.PutRaw(tbl, map[string]av{"pk": S("a"), "v": S("1")}); err != nil {
+		t.Fatal(err)
+	}
+	// "attribute_exists(pk) AND " is 25 bytes, the last term 20.
+	conds := func(n int) string { return strings.Repeat("attribute_exists(pk) AND ", n) + "attribute_exists(pk)" }
+	upd := func(cond string, nm map[string]string, vals map[string]av) error {
+		_, err := f.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: aws.String(tbl), Key: key("a"), UpdateExpression: aws.String("SET v = :two"),
+			ConditionExpression: aws.String(cond), ExpressionAttributeNames: nm, ExpressionAttributeValues: vals})
+		return err
+	}
+	two := func(m map[string]av) map[string]av { m[":two"] = S("2"); return m }
+	if c := conds(163); len(c) != MaxExpressionBytes-1 {
+		t.Fatalf("len %d", len(c))
+	}
+	if err := upd(conds(163), nil, two(map[string]av{})); err != nil {
+		t.Errorf("a condition of %d bytes: %v", len(conds(163)), err)
+	}
+	if err := f.PutRaw(tbl, map[string]av{"pk": S("a"), "v": S("1")}); err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("x", 300)
+	for name, err := range map[string]error{
+		"a condition over 4 KB":              upd(conds(164), nil, two(map[string]av{})),
+		"a name placeholder over 255 bytes":  upd("attribute_exists(#"+long+")", map[string]string{"#" + long: "v"}, two(map[string]av{})),
+		"a value placeholder over 255 bytes": upd("v = :"+long, nil, two(map[string]av{":" + long: S("2")})),
+		"names and values over 2 MB":         upd("v = :big", nil, two(map[string]av{":big": M(map[string]av{"k": S(strings.Repeat("x", 2<<20))})})),
+	} {
+		if !isValidation(err) {
+			t.Errorf("%s: %v, want ValidationException", name, err)
+		}
+	}
+	setMany := "SET " + strings.Repeat("v = :two, ", 410) + "v = :two"
+	if _, err := f.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: aws.String(tbl), Key: key("a"), UpdateExpression: aws.String(setMany),
+		ExpressionAttributeValues: two(map[string]av{})}); !isValidation(err) || len(setMany) <= MaxExpressionBytes {
+		t.Errorf("an update expression of %d bytes: %v, want ValidationException", len(setMany), err)
+	}
+	_, err := f.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{{Update: &types.Update{
+		TableName: aws.String(tbl), Key: key("a"), UpdateExpression: aws.String("SET v = :two"), ConditionExpression: aws.String(conds(164)),
+		ExpressionAttributeValues: two(map[string]av{})}}}})
+	if !isValidation(err) {
+		t.Errorf("a transaction's condition over 4 KB: %v, want ValidationException", err)
+	}
+	if v := f.Item(tbl, "a")["v"].(*types.AttributeValueMemberS).Value; v != "1" {
+		t.Errorf("v = %s: a rejected write applied", v)
+	}
+}
+
+func TestAVSize(t *testing.T) {
+	for _, c := range []struct {
+		v    av
+		want int
+	}{
+		{S("abc"), 3},
+		{N("12"), 2},
+		{&types.AttributeValueMemberB{Value: []byte{1, 2}}, 2},
+		{SS("a", "bc"), 3},
+		{&types.AttributeValueMemberNS{Value: []string{"1", "23"}}, 3},
+		{&types.AttributeValueMemberBS{Value: [][]byte{{1}, {2, 3}}}, 3},
+		{M(map[string]av{"ab": S("c")}), 3},
+		{&types.AttributeValueMemberL{Value: []av{S("a"), N("1")}}, 2},
+		{&types.AttributeValueMemberBOOL{Value: true}, 1},
+		{&types.AttributeValueMemberNULL{Value: true}, 1},
+	} {
+		if got := avSize(c.v); got != c.want {
+			t.Errorf("avSize(%T) = %d, want %d", c.v, got, c.want)
+		}
+	}
+}

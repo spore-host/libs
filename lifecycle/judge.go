@@ -12,6 +12,13 @@ import "time"
 // new ones these two are authoritative. A backstop or an actor judges an
 // item with them, then acts only as judged: SetIdleIfUnchanged and
 // ClaimIfUnchanged with ExpectOf the item it judged.
+//
+// Older clients share the table (libs#96). One of v0.55.0 records no time:
+// its activation sets ACTIVE and bumps the epoch, and leaves lastActivityAt
+// as it was. InUse takes such an item for in use until an idle write ends
+// it, and IdleSince never dates its idleness before the idle write that did:
+// every activation, of every version, removes the stored idleSince, which
+// IdleSince never undercuts.
 
 // InUse reports whether the item, as read, is in use at now. It is, while
 // any of these holds:
@@ -47,12 +54,23 @@ func boundOr(markBound, def time.Duration) time.Duration {
 // latest of
 //
 //   - LastActivityAt (a mark added or removed, a hold added or removed, a
-//     MarkActive, an active Observe, a Release);
+//     MarkActive, an active Observe, a Release, and an idle Observe that
+//     ended what no time on the item recorded);
 //   - each mark's time (for one with none, as InUse measures it) plus
 //     markBound, and PulseAt plus markBound;
 //   - the lease's heartbeat plus DefaultStaleAfter;
-//   - the stored IdleSince, when an older client wrote the state last (the
-//     stamps differ) or the item has none of the times above.
+//   - the stored IdleSince: when the item was first recorded idle since its
+//     last activation (an idle Observe or SetIdleIfUnchanged, of any
+//     version). Every activation of every version (MarkActive, Mark,
+//     AddHold), every active Observe and every Release removes it, so it is
+//     never earlier than an activation an older client recorded no time for
+//     (libs#96): a v0.55.0 MarkActive leaves lastActivityAt as it was, and
+//     a v0.56.0 or v0.57.0 idle write that then stamps the state makes the
+//     item timed again.
+//
+// So an item recorded IDLE is idle from no earlier than its first idle
+// record since its last activation, as Claim (and ClaimIfUnchanged with a
+// grace) also require, and never earlier than any creator's mark.
 //
 // It is the zero time for an item in use, and for one with no time at all
 // (an absent item): callers compare now.Sub(IdleSince(...)) with their grace
@@ -82,14 +100,13 @@ func untimed(it Item) bool {
 }
 
 // markAt is when a mark is aged from: its own time, or, for one with no
-// readable time, the item's ActiveAt or LastActivityAt, whichever is later
-// (zero when it has neither: dead outright).
+// readable time, the item's ActiveAt (zero when it has none: dead outright).
+// Not LastActivityAt: unrelated writes keep refreshing it, which would keep
+// such a mark from ever ageing out.
 func markAt(it Item, m MarkInfo) time.Time {
 	if !m.At.IsZero() {
 		return m.At
 	}
-	// Only the activation that wrote it: lastActivityAt, which unrelated
-	// writes keep refreshing, would keep it from ever ageing out.
 	return it.ActiveAt
 }
 
@@ -137,8 +154,8 @@ func idleSince(it Item, now time.Time, markBound, staleAfter time.Duration) time
 	if it.Lease != nil && !it.Lease.Heartbeat.IsZero() {
 		later(it.Lease.Heartbeat.Add(staleAfter))
 	}
-	if latest.IsZero() || untimed(it) {
-		later(it.IdleSince)
-	}
+	// Whoever recorded it idle, and whatever the stamps say since: only
+	// activations remove it (libs#96).
+	later(it.IdleSince)
 	return latest
 }

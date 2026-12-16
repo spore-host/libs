@@ -864,6 +864,10 @@ func TestClaimRefusals(t *testing.T) {
 	if _, _, err := e.c.Observe(ctx, tool, region, false); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := e.c.Claim(ctx, tool, region, 0); !errors.Is(err, lifecycle.ErrNotClaimable) || !strings.Contains(err.Error(), "marked it active within the mark bound") {
+		t.Errorf("Claim with zero grace inside the MarkActive's bound = %v", err)
+	}
+	e.advance(lifecycle.DefaultMarkBound)
 	if _, err := e.c.Claim(ctx, tool, region, 0); err != nil {
 		t.Fatalf("Claim with zero grace = %v", err)
 	}

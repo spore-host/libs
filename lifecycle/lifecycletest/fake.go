@@ -8,7 +8,8 @@
 // error types (ResourceNotFoundException, ConditionalCheckFailedException,
 // TransactionCanceledException, ...), so the code under test exercises the same
 // error handling it runs against AWS. Expressions outside the supported subset
-// are rejected rather than guessed at.
+// are rejected rather than guessed at, and so are expressions past DynamoDB's
+// size limits (MaxExpressionBytes), with its ValidationException.
 //
 // It is safe for concurrent use; every operation is atomic. Hook, if set, runs
 // at the start of every operation, outside the lock, which is how a test drives
@@ -354,7 +355,90 @@ type write struct {
 	ret   bool                                                                               // return the old item on condition failure
 }
 
+// MaxExpressionBytes is DynamoDB's limit on the length of any one expression
+// string (a ConditionExpression or an UpdateExpression): 4 KB. A longer one
+// is a ValidationException, not a condition failure, so the write fails
+// whatever the item holds.
+const MaxExpressionBytes = 4096
+
+// DynamoDB's other expression parameter limits (Service quotas, "Expression
+// parameters"): any one placeholder (#name, :value), and all names and
+// values together.
+const (
+	maxPlaceholderBytes  = 255
+	maxSubstitutionBytes = 2 << 20
+)
+
+// checkLimits rejects what DynamoDB rejects for its size before it reads
+// the item.
+func checkLimits(condExpr, updExpr *string, names map[string]string, values map[string]types.AttributeValue) error {
+	for _, e := range []struct {
+		what string
+		expr *string
+	}{{"ConditionExpression", condExpr}, {"UpdateExpression", updExpr}} {
+		if e.expr != nil && len(*e.expr) > MaxExpressionBytes {
+			return validation(fmt.Sprintf("Invalid %s: Expression size has exceeded the maximum allowed size; expression size: %d", e.what, len(*e.expr)))
+		}
+	}
+	total := 0
+	for k, v := range names {
+		if len(k) > maxPlaceholderBytes {
+			return validation("ExpressionAttributeNames contains invalid key: longer than 255 bytes: " + k[:32] + "...")
+		}
+		total += len(k) + len(v)
+	}
+	for k, v := range values {
+		if len(k) > maxPlaceholderBytes {
+			return validation("ExpressionAttributeValues contains invalid key: longer than 255 bytes: " + k[:32] + "...")
+		}
+		total += len(k) + avSize(v)
+	}
+	if total > maxSubstitutionBytes {
+		return validation(fmt.Sprintf("ExpressionAttributeNames and ExpressionAttributeValues exceed the maximum size of 2 MB: %d bytes", total))
+	}
+	return nil
+}
+
+// avSize is the size of v's names and values, in bytes.
+func avSize(v types.AttributeValue) int {
+	n := 0
+	switch v := v.(type) {
+	case *types.AttributeValueMemberS:
+		n = len(v.Value)
+	case *types.AttributeValueMemberN:
+		n = len(v.Value)
+	case *types.AttributeValueMemberB:
+		n = len(v.Value)
+	case *types.AttributeValueMemberSS:
+		for _, e := range v.Value {
+			n += len(e)
+		}
+	case *types.AttributeValueMemberNS:
+		for _, e := range v.Value {
+			n += len(e)
+		}
+	case *types.AttributeValueMemberBS:
+		for _, e := range v.Value {
+			n += len(e)
+		}
+	case *types.AttributeValueMemberM:
+		for k, e := range v.Value {
+			n += len(k) + avSize(e)
+		}
+	case *types.AttributeValueMemberL:
+		for _, e := range v.Value {
+			n += avSize(e)
+		}
+	default: // BOOL, NULL
+		n = 1
+	}
+	return n
+}
+
 func (f *Fake) prepare(t *table, key map[string]types.AttributeValue, condExpr, updExpr *string, names map[string]string, values map[string]types.AttributeValue) (string, cond, *update, error) {
+	if err := checkLimits(condExpr, updExpr, names, values); err != nil {
+		return "", nil, nil, err
+	}
 	k, err := t.keyOf(key)
 	if err != nil {
 		return "", nil, nil, err

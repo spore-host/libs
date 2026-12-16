@@ -32,14 +32,24 @@
 // accepted, so that SPORE_LASTMILE=reap is not an error, but runs as report
 // mode with a warning until libs#79 flips it. Result.Did is always empty.
 //
-// Because report mode never calls Observe, it never starts the idle clock: a
-// tool with no backstop reports "would claim" only once something else has
-// recorded it idle for the grace. libs#79 has to settle two things report
-// mode leaves open. lifecycle.Client.Claim refuses an item in state TEARDOWN,
-// so a stale teardown cannot be claimed directly; it is returned to IDLE (with
-// its first idleSince) by an idle Observe, which only a caller that sees every
-// activity signal may make. And reap mode has to call Observe for a tool with
-// no backstop, so it needs the same visibility.
+// Report mode never calls Observe. For a tool with no backstop it reports
+// what reap mode's writes would do with the item as it is (an idle Observe,
+// then Claim with the grace), and so never a teardown that Claim would
+// refuse. An item with a hold, a creator's live mark or a MarkActive younger
+// than the mark bound is in use, whatever its state says (lifecycle InUse):
+// the idle Observe records nothing over a live mark, and Claim refuses all
+// three. Otherwise the grace runs from the idleSince stored in the item,
+// which the idle Observe keeps and Claim measures; an item with none (an
+// ACTIVE item, however long ago its creators ended, or none at all, with
+// resources in the footprint) has not started its grace, which Observe would
+// start now.
+//
+// libs#79 has to settle two things report mode leaves open.
+// lifecycle.Client.Claim refuses an item in state TEARDOWN, so a stale
+// teardown cannot be claimed directly; it is returned to IDLE (with its first
+// idleSince) by an idle Observe, which only a caller that sees every activity
+// signal may make. And reap mode has to call Observe for a tool with no
+// backstop, so it needs the same visibility.
 //
 // # Never in the way
 //
@@ -91,10 +101,13 @@
 // The scopes are Options.Regions, plus "global" if the lifecycle Client has a
 // ControlRegion. Each due scope is checked for a stale lease (and, with
 // FullVisibility, for idleness), and the lifecycle table in its region is
-// checked for emptiness. The residue is judged in the global scope, after
-// reading the tool's item in every scope, due or not: one item anywhere keeps
-// it. So the residue check needs a ControlRegion, and Regions must list every
-// region the tool can have used, not just the one this command touched.
+// checked for emptiness. A lock (lifecycle LockIfUnchanged, a backstop's
+// short exclusion for its own maintenance) is not a teardown: a live one is
+// reported and left alone, and a stale one is nothing to resume. The residue
+// is judged in the global scope, after reading the tool's item in every
+// scope, due or not: one item anywhere keeps it. So the residue check needs a
+// ControlRegion, and Regions must list every region the tool can have used,
+// not just the one this command touched.
 //
 // # Integrating it (spawn, lagotto, calque)
 //

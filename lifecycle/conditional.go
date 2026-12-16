@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -37,7 +39,10 @@ var ErrChanged = errors.New("lifecycle: the item changed since it was read")
 // applied: the write stands; only its result could not be read.
 var ErrApplied = errors.New("lifecycle: the write was applied")
 
-// Expect is an item as a caller judged it.
+// Expect is an item as a caller judged it. A write conditional on it
+// refuses any activation since, of any version: every MarkActive, Mark and
+// AddHold bumps the epoch (a v0.55.0 one too, which stamps no time), and an
+// older backstop's active Observe or Release changes the state.
 type Expect struct {
 	// Exists is false for an item that was absent.
 	Exists bool
@@ -105,6 +110,67 @@ func laEqual(t time.Time, nm map[string]string, vals map[string]types.AttributeV
 	}
 	vals[":xlast"] = s(formatTime(t))
 	return "#lastActivityAt = :xlast"
+}
+
+// markClauseCap is the most creator marks a claim or idle write checks one
+// by one in its condition (noLiveMarks). Each check adds some 30 bytes to
+// the condition, and DynamoDB rejects a condition expression over 4 KB with
+// a ValidationException, not a refusal: the write just fails. An item can
+// hold any number of marks (a few hundred creators that mark one scope and
+// crash), and the idle Observe is the write that removes dead ones, so an
+// unbounded check would leave such an item in use for good.
+//
+// Past the cap, none of the marks is checked one by one: the write rests on
+// the epoch and lastActivityAt pins, as every write did before libs#96, and
+// each write still refuses on its read any mark that is live then. Every
+// Mark bumps the epoch, and every RefreshMark and MarkDone stamps
+// lastActivityAt, so what the pins miss is only a refresh between the read
+// and the write whose stamp is the very millisecond the writer read; and a
+// creator whose mark such a write removed, or whose scope it claimed, finds
+// out at its next RefreshMark (false) and stops. 32 checks keep each write's
+// condition and update together under 1.5 KB, against DynamoDB's 4 KB for
+// either.
+const markClauseCap = 32
+
+// noLiveMarks is the condition that none of the marks judged on it (the item
+// as read) is live at now by markBound, and, with pulse, that its MarkActive
+// pulse is not: checked on the item as the write finds it, so a claim does
+// not rest on the lastActivityAt pin alone, which misses a refresh stamped
+// in the millisecond judged (libs#96). A mark added since is an activation,
+// which the epoch condition refuses. A mark with no readable time, which no
+// writer of this package stores, is left to the pin, and so is every mark
+// of an item with more than markClauseCap timed ones. "" when there is
+// nothing to check.
+//
+// Its size is bounded whatever the item holds: at most markClauseCap mark
+// clauses and the pulse's, with placeholders #mk0 to #mk31. The mark tokens
+// go in ExpressionAttributeNames as values, which DynamoDB bounds only in
+// total (2 MB), and an item (400 KB) bounds them below that.
+func noLiveMarks(it Item, now time.Time, markBound time.Duration, pulse bool, nm map[string]string, vals map[string]types.AttributeValue) string {
+	var c []string
+	if pulse {
+		nm["#pulseAt"] = attrPulseAt
+		c = append(c, "NOT (#pulseAt > :markCut)")
+	}
+	var timed []MarkInfo
+	for _, m := range it.Marks {
+		if !m.At.IsZero() {
+			timed = append(timed, m)
+		}
+	}
+	if len(timed) > markClauseCap {
+		timed = nil
+	}
+	for i, m := range timed {
+		k := "#mk" + strconv.Itoa(i)
+		nm["#marks"], nm[k] = attrMarks, m.Token
+		c = append(c, "NOT (#marks."+k+" > :markCut)")
+	}
+	if len(c) == 0 {
+		return ""
+	}
+	vals[":markCut"] = s(formatTime(now.Add(-markBound)))
+	return " AND " + strings.Join(c, " AND ")
 }
 
 // retryable reports whether a write may simply be tried again: a throttle,
@@ -244,9 +310,19 @@ func (c *Client) markWrite(ctx context.Context, tool tags.Tool, scope, token, up
 // with no mark (the marks judged were, by the caller's own rule, creators
 // that died) and no lease (one judged stale; never a live one). An absent
 // item (e.Exists false) is created IDLE, and the table with it. Otherwise it
-// writes nothing and returns ErrChanged. No hold may be on it. It checks the
-// closing sentinel in the same transaction (ErrTableClosing). A throttle or
-// conflict is tried again.
+// writes nothing and returns ErrChanged. No hold may be on it, nor a
+// creator's mark or MarkActive younger than Options.MarkBound (ErrInUse). It
+// checks the closing sentinel in the same transaction (ErrTableClosing). A
+// throttle or conflict is tried again.
+//
+// It leaves lastActivityAt as judged, so the item it leaves is e made IDLE
+// with no lease (Epoch, LastActivity as e): a caller claims exactly that
+// (ClaimIfUnchanged, grace 0), with no read in between. Unlike an idle
+// Observe it does not stamp what it ends (libs#96: a dead mark, or an older
+// client's ACTIVE a caller judged past); IdleSince bounds the item by the
+// idleSince it sets instead, so a reader of this version still dates the
+// item's idleness from no earlier than this write. A reader of v0.56.0 or
+// v0.57.0 does not.
 func (c *Client) SetIdleIfUnchanged(ctx context.Context, tool tags.Tool, scope string, e Expect) (Item, error) {
 	a, region, key, err := c.target(tool, scope)
 	if err != nil {
@@ -255,9 +331,12 @@ func (c *Client) SetIdleIfUnchanged(ctx context.Context, tool tags.Tool, scope s
 	// As read: an item still as judged but with a creator's live mark or a
 	// fresh pulse is in use, whatever the caller judged (the same guard as
 	// the idle Observe and the claims). The write is conditional on
-	// lastActivityAt, so this read is the item it writes.
+	// lastActivityAt, so this read is the item it writes, and checks again
+	// that none of the marks it removes, nor the pulse, is live.
+	var judged Item
 	if e.Exists {
 		it, exists, err := c.get(ctx, a, key)
+		judged = it
 		switch {
 		case isNotFound(err):
 			return Item{}, fmt.Errorf("lifecycle: set %s idle: the table is gone: %w", key, ErrChanged)
@@ -292,7 +371,7 @@ func (c *Client) SetIdleIfUnchanged(ctx context.Context, tool tags.Tool, scope s
 		nm["#state"], nm["#marks"], nm["#lease"] = attrState, attrMarks, attrLease
 		vals := map[string]types.AttributeValue{":idle": s(string(StateIdle)), ":now": s(formatTime(now)),
 			":tool": s(string(tool)), ":scope": s(scope), ":stale": s(c.staleBefore(now))}
-		cond := e.cond(nm, vals) + " AND attribute_not_exists(#holds) AND " + noLiveLease
+		cond := e.cond(nm, vals) + " AND attribute_not_exists(#holds) AND " + noLiveLease + noLiveMarks(judged, now, c.o.MarkBound, e.Exists, nm, vals)
 		upStamp := stamp(StateIdle, false, nm, vals)
 		_, err = a.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
 			sentinelAbsent(),
@@ -350,7 +429,7 @@ func (c *Client) SetIdleIfUnchanged(ctx context.Context, tool tags.Tool, scope s
 		case b.what == "sentinel":
 			return Item{}, fmt.Errorf("lifecycle: set %s idle: %w", key, ErrTableClosing)
 		case b.what == "lease":
-			return Item{}, fmt.Errorf("lifecycle: set %s idle: %w", key, changedOrInUse(e, b.item))
+			return Item{}, fmt.Errorf("lifecycle: set %s idle: %w", key, c.changedOrInUse(e, b.item))
 		default:
 			err = errors.New("transaction conflict")
 		}
@@ -363,11 +442,13 @@ func (c *Client) SetIdleIfUnchanged(ctx context.Context, tool tags.Tool, scope s
 var ErrInUse = errors.New("lifecycle: the item is in use (a hold, a live lease, or a creator's live mark or pulse)")
 
 // changedOrInUse is why a conditional idle of e was refused, from the item
-// the refusal returned: ErrInUse when it is still e but held or leased,
-// ErrChanged otherwise.
-func changedOrInUse(e Expect, old map[string]types.AttributeValue) error {
+// the refusal returned: ErrInUse when it is still e but held, leased, or
+// with a creator's live mark or pulse on it, ErrChanged otherwise.
+func (c *Client) changedOrInUse(e Expect, old map[string]types.AttributeValue) error {
 	it := decodeItem(old)
-	if old != nil && e.matches(it, true) && (len(it.Holds) > 0 || it.Lease != nil) {
+	now := c.now()
+	if old != nil && e.matches(it, true) && (len(it.Holds) > 0 || it.Lease != nil || liveMark(it, now, c.o.MarkBound) ||
+		!it.PulseAt.IsZero() && now.Sub(it.PulseAt) < c.o.MarkBound) {
 		return ErrInUse
 	}
 	return ErrChanged
@@ -376,10 +457,23 @@ func changedOrInUse(e Expect, old map[string]types.AttributeValue) error {
 // ClaimIfUnchanged takes the teardown lease as Claim does, but only if the
 // item is still exactly e: an IDLE item idle for at least grace (with no
 // lease, or a stale one, which it takes over), or a TEARDOWN one whose lease
-// (e.LeaseToken) has gone stale, which it takes over. A caller that judged
-// the item with IdleSince passes grace 0. No hold may exist. Any difference (a creator marked, a hold, another
-// claim) refuses it with a *NotClaimableError ("changed since it was
-// judged").
+// (e.LeaseToken) has gone stale, which it takes over. No hold may exist, nor
+// a creator's mark or MarkActive younger than Options.MarkBound. Any
+// difference (a creator marked, a hold, another claim) refuses it with a
+// *NotClaimableError ("changed since it was judged", or "changed while
+// claiming" when it came between the read and the write).
+//
+// The write's condition is e (an activation since, of any version, bumps
+// the epoch), no hold or live lease, and none of the marks read, nor the
+// pulse, live at the write (noLiveMarks: mark by mark for up to 32 marks;
+// past that, the lastActivityAt every refresh stamps, which e pins). With a
+// grace it also requires the stored idleSince to be at least grace old, a
+// bound every activation of every version resets: so a claim with the
+// caller's own grace refuses within a grace of any creator's activation,
+// stamped or not, whatever the caller judged. A caller that judged the item
+// with IdleSince may pass grace 0, and must, after recording the item idle
+// itself (SetIdleIfUnchanged sets idleSince now): its judgment is then the
+// grace.
 func (c *Client) ClaimIfUnchanged(ctx context.Context, tool tags.Tool, scope string, grace time.Duration, e Expect) (*Lease, error) {
 	if grace < 0 {
 		return nil, errors.New("lifecycle: negative grace")
@@ -400,9 +494,11 @@ func (c *Client) ClaimIfUnchanged(ctx context.Context, tool tags.Tool, scope str
 	case !e.matches(it, exists):
 		return nil, refuse("changed since it was judged")
 	case liveMark(it, c.now(), c.o.MarkBound):
-		// A creator still running: e pins lastActivityAt, so this read
-		// (which matches it) decides.
+		// A creator still running; the write checks the marks read again.
 		return nil, refuse("a creator's mark is live")
+	case !it.PulseAt.IsZero() && c.now().Sub(it.PulseAt) < c.o.MarkBound:
+		// In use (InUse), as SetIdleIfUnchanged refuses it.
+		return nil, refuse("a creator marked it active within the mark bound")
 	case len(it.Holds) > 0:
 		return nil, refuse(fmt.Sprintf("held by %v", it.Holds))
 	}
@@ -436,7 +532,7 @@ func (c *Client) ClaimIfUnchanged(ctx context.Context, tool tags.Tool, scope str
 			attrToken: s(token), attrOwner: s(c.o.Owner), attrClient: s(id), attrHeartbeat: s(formatTime(now)), attrStep: s(""),
 		}},
 	}
-	cond := e.cond(nm, vals) + " AND attribute_not_exists(#holds) AND " + noLiveLease
+	cond := e.cond(nm, vals) + " AND attribute_not_exists(#holds) AND " + noLiveLease + noLiveMarks(it, now, c.o.MarkBound, true, nm, vals)
 	if e.State == StateIdle && grace > 0 {
 		nm["#idleSince"] = attrIdleSince
 		vals[":cutoff"] = s(formatTime(now.Add(-grace)))
