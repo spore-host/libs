@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-16
+
 ### Added
 
 - **`lifecycletest`: the `Fake` enforces DynamoDB's expression size limits.** It now rejects, with a `ValidationException` as DynamoDB does, and before writing anything: a condition or update expression over 4 KB (`MaxExpressionBytes`), a name or value placeholder over 255 bytes, and names and values over 2 MB together. A write whose expression grows with what an item holds then fails in tests, not only in AWS.
@@ -623,7 +625,8 @@ of this and earlier tags (`update`, `i18n`, `catalog`, `pricing` packages).
 
 ---
 
-[Unreleased]: https://github.com/spore-host/libs/compare/v0.57.0...HEAD
+[Unreleased]: https://github.com/spore-host/libs/compare/v0.58.0...HEAD
+[0.58.0]: https://github.com/spore-host/libs/compare/v0.57.0...v0.58.0
 [0.57.0]: https://github.com/spore-host/libs/compare/v0.56.0...v0.57.0
 [0.56.0]: https://github.com/spore-host/libs/compare/v0.55.0...v0.56.0
 [0.55.0]: https://github.com/spore-host/libs/compare/v0.54.0...v0.55.0
