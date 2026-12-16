@@ -103,7 +103,9 @@ type Options struct {
 	Grace time.Duration
 
 	// Now is the clock for the rate limit and the grace. Default time.Now.
-	// (Lease staleness is the lifecycle Client's call, on its own clock.)
+	// (Lease staleness, and whether an item is in use and since when it has
+	// been idle, are the lifecycle Client's call, on its own clock and mark
+	// bound.)
 	Now func() time.Time
 	// StatePath is the rate-limit state file. Default DefaultStatePath().
 	StatePath string
@@ -435,9 +437,21 @@ func (r *runner) scope(ctx context.Context, sc string, all []string) {
 	o := &r.o
 	key := lifecycle.ItemKey(o.Tool, sc)
 	it, ok, err := call2(ctx, func() (lifecycle.Item, bool, error) { return o.Lifecycle.Get(ctx, o.Tool, sc) })
+	// A lock (lifecycle LockIfUnchanged, LeaseInfo.Kind "lock") is a
+	// backstop's short exclusion for its own maintenance, not a teardown: a
+	// live one is left alone, and a stale one is nothing to resume.
+	lock := ok && it.Lease != nil && it.Lease.Kind != ""
 	switch {
 	case err != nil:
 		r.warn("read %s: %v", key, err)
+	case lock && !o.Lifecycle.LeaseStale(it):
+		r.note("%s: locked by %s for its maintenance (heartbeat %s), not a teardown; left alone", key, it.Lease.Owner, it.Lease.Heartbeat.Format(time.RFC3339))
+	case lock && !o.FullVisibility:
+		r.note("%s: a lock by %s went stale (heartbeat %s), not a teardown: nothing to resume; idle check skipped: "+
+			"%s has a backstop or cannot read every activity signal (FullVisibility is false)", key, it.Lease.Owner, it.Lease.Heartbeat.Format(time.RFC3339), o.Tool)
+	case lock:
+		r.note("%s: a lock by %s went stale (heartbeat %s), not a teardown: nothing to resume", key, it.Lease.Owner, it.Lease.Heartbeat.Format(time.RFC3339))
+		r.idle(ctx, sc, it, ok)
 	case ok && it.Lease != nil && o.Lifecycle.LeaseStale(it):
 		r.would(Action{
 			Kind:   KindResumeTeardown,
@@ -465,6 +479,11 @@ func (r *runner) scope(ctx context.Context, sc string, all []string) {
 
 // idle is the idle check of a tool with no backstop, in report mode: what
 // Observe and Claim would do, worked out from Get and the tool's Activity.
+// The item is judged as every reader judges it, by lifecycle's InUse and
+// IdleSince (the Client's, on its clock and mark bound): a live mark or a
+// MarkActive younger than the bound is in use whatever the state says, and
+// an item whose creators have all ended is idle from then, whether or not
+// anything recorded it IDLE.
 func (r *runner) idle(ctx context.Context, sc string, it lifecycle.Item, exists bool) {
 	o := &r.o
 	key := lifecycle.ItemKey(o.Tool, sc)
@@ -486,8 +505,12 @@ func (r *runner) idle(ctx context.Context, sc string, it lifecycle.Item, exists 
 		return
 	}
 	var idleSince time.Time
-	if exists && (it.State == lifecycle.StateIdle || it.State == lifecycle.StateTeardown) {
-		idleSince = it.IdleSince
+	if exists {
+		if why := whyInUse(o.Lifecycle, it); why != "" {
+			r.note("%s: in use: %s; nothing to tear down", key, why)
+			return
+		}
+		idleSince = o.Lifecycle.IdleSince(it, 0)
 	}
 	if idleSince.IsZero() {
 		if !exists && len(r.scopeResources(ctx, sc)) == 0 {
@@ -497,7 +520,7 @@ func (r *runner) idle(ctx context.Context, sc string, it lifecycle.Item, exists 
 		r.note("%s: idle; Observe would start the %s grace now (report mode does not write it)", key, o.Grace)
 		return
 	}
-	idleFor := r.now().Sub(idleSince)
+	idleFor := max(r.now().Sub(idleSince), 0)
 	if idleFor < o.Grace {
 		r.note("%s: idle for %s of the %s grace", key, idleFor.Round(time.Minute), o.Grace)
 		return
@@ -510,6 +533,29 @@ func (r *runner) idle(ctx context.Context, sc string, it lifecycle.Item, exists 
 		Detail: fmt.Sprintf("idle since %s, %s; grace %s", idleSince.Format(time.RFC3339), idleFor.Round(time.Minute), o.Grace),
 	})
 	r.plan(ctx, sc, r.scopeResources(ctx, sc))
+}
+
+// whyInUse says why the item is in use (lifecycle InUse, with the Client's
+// mark bound), or "" when it is not. idle calls it only for an item with no
+// hold and no live lease, which scope and idle report first.
+func whyInUse(lc *lifecycle.Client, it lifecycle.Item) string {
+	if !lc.InUse(it, 0) {
+		return ""
+	}
+	at := func(t time.Time) string { return t.UTC().Format(time.RFC3339) }
+	for _, m := range it.Marks {
+		switch {
+		case !lc.InUse(lifecycle.Item{Marks: []lifecycle.MarkInfo{m}, ActiveAt: it.ActiveAt}, 0):
+		case m.At.IsZero():
+			return "a creator's mark with no time, aged from the activation at " + at(it.ActiveAt) + ", is live"
+		default:
+			return "a creator's mark from " + at(m.At) + " is live"
+		}
+	}
+	if lc.InUse(lifecycle.Item{PulseAt: it.PulseAt}, 0) {
+		return "a creator marked it active at " + at(it.PulseAt)
+	}
+	return "it is ACTIVE from an older client, which records no time to age it by (an idle Observe ends it)"
 }
 
 // table reports an empty lifecycle table in the scope's region, once per

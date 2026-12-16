@@ -27,8 +27,12 @@ import (
 // lease is left alone, and so is an item with a creator mark younger than
 // Options.MarkBound (a creator the backstop cannot see is running): an idle
 // Observe then records nothing. Older marks (creators that died) are removed
-// along with ACTIVE. An active Observe stamps lastActivityAt every time.
-// Observe creates the table and the item if they do not exist.
+// along with ACTIVE. An active Observe stamps lastActivityAt every time. An
+// idle one stamps it when it ends what no time on the item records (a mark
+// it removes, an older client's ACTIVE, IDLE or TEARDOWN: endedAt), so that
+// a reader of any version dates the item's idleness from no earlier than
+// that (libs#96). Observe creates the table and the item if they do not
+// exist.
 //
 // It returns the item as it now stands and how long the tool has been idle.
 // While the table is being deleted (a live closer's sentinel) it returns
@@ -169,10 +173,16 @@ func (c *Client) observeOnce(ctx context.Context, a API, key string, tool tags.T
 		vals[":now"] = s(formatTime(now))
 		vals[":stale"] = s(c.staleBefore(now))
 		upd = "SET #state = :idle, #idleSince = if_not_exists(#idleSince, :now), #tool = :tool, #scope = :scope" +
-			stamp(StateIdle, false, nm, vals) + " REMOVE #lease, #marks"
+			stamp(StateIdle, false, nm, vals)
 		// As read: the epoch (an activation), and lastActivityAt (any other
 		// change: a mark refreshed or ended, a hold removed, a release).
-		cond = epochCond(it.Epoch, vals) + " AND " + laEqual(it.LastActivityAt, nm, vals) + " AND attribute_not_exists(#holds) AND " + noLiveLease
+		cond = epochCond(it.Epoch, vals) + " AND " + laEqual(it.LastActivityAt, nm, vals) + " AND attribute_not_exists(#holds) AND " + noLiveLease +
+			noLiveMarks(it, now, c.o.MarkBound, false, nm, vals)
+		if at := endedAt(it, now); at.After(it.LastActivityAt) {
+			vals[":ended"] = s(formatTime(at))
+			upd += ", #lastActivityAt = :ended"
+		}
+		upd += " REMOVE #lease, #marks"
 	}
 	u := &types.Update{
 		TableName:                 aws.String(TableName),
@@ -204,10 +214,38 @@ func (c *Client) observeOnce(ctx context.Context, a API, key string, tool tags.T
 	}
 }
 
+// endedAt is when an idle write over it, as read, ends what keeps it in use
+// that no time on it records, which the write records as its lastActivityAt
+// (libs#96); zero when it ends nothing of the kind.
+//
+//   - Now, for a mark it removes: a creator this write takes for one that
+//     died, by its own bound. A reader with a longer bound counted it live
+//     until now; the mark's time plus this bound would move that reader's
+//     IdleSince back.
+//   - Now, for an older client's ACTIVE, which records no time (InUse: in
+//     use until an idle write ends it).
+//   - The stored idleSince, for an older client's IDLE or TEARDOWN, which
+//     an older reader dated the item's idleness from: a teardown of one
+//     whose holder died resumes at once, as its claimant judged it due.
+//
+// No reader's IdleSince moves back across the write: this version's take
+// the stored idleSince anyway, and older ones read the stamp.
+func endedAt(it Item, now time.Time) time.Time {
+	switch {
+	case len(it.Marks) > 0, untimed(it) && it.IdleSince.IsZero():
+		return now
+	case untimed(it):
+		return it.IdleSince
+	}
+	return time.Time{}
+}
+
 // Claim takes the teardown lease on tool in scope, once the tool has been
 // idle for at least grace. It sets state=TEARDOWN and a fresh lease, on
-// condition that the item is still IDLE at the epoch it read, idleSince is
-// at least grace old, no hold exists, and no live lease exists.
+// condition that the item is still IDLE at the epoch and lastActivityAt it
+// read, idleSince is at least grace old, no hold exists, no live lease
+// exists, and none of the creator marks it read (each older than
+// Options.MarkBound, or it refuses) has been refreshed since.
 //
 // After a successful Claim the caller must re-read its activity signals; if
 // any is live it calls Lease.Release. Otherwise it deletes, calling
@@ -240,7 +278,7 @@ func (c *Client) Claim(ctx context.Context, tool tags.Tool, scope string, grace 
 		return nil, refuse("lease held by " + it.Lease.Owner)
 	case liveMark(it, now, c.o.MarkBound):
 		// A creator still running (a mark an older backstop's idle Observe
-		// left): the condition pins lastActivityAt, so this read decides.
+		// left); the write checks the marks read again (noLiveMarks).
 		return nil, refuse("a creator's mark is live")
 	case it.State != StateIdle || it.IdleSince.IsZero():
 		return nil, refuse("state is " + string(it.State))
@@ -270,7 +308,7 @@ func (c *Client) Claim(ctx context.Context, tool tags.Tool, scope string, grace 
 	}
 	nm := names(attrState, attrLease, attrEpoch, attrIdleSince, attrHolds, attrHeartbeat, attrIncomplete)
 	cond := "#state = :idle AND " + epochCond(it.Epoch, vals) + " AND " + laEqual(it.LastActivityAt, nm, vals) +
-		" AND #idleSince <= :cutoff AND attribute_not_exists(#holds) AND " + noLiveLease
+		" AND #idleSince <= :cutoff AND attribute_not_exists(#holds) AND " + noLiveLease + noLiveMarks(it, now, c.o.MarkBound, false, nm, vals)
 	_, err = a.UpdateItem(ctx, &dynamodb.UpdateItemInput{
 		TableName:                 aws.String(TableName),
 		Key:                       keyOf(key),

@@ -78,8 +78,8 @@ func TestInUseDefinition(t *testing.T) {
 	}
 }
 
-// TestIdleSinceDefinition: the latest of the times, and the stored IdleSince
-// only for an older client's write or an item with no times.
+// TestIdleSinceDefinition: the latest of the times and the stored
+// IdleSince.
 func TestIdleSinceDefinition(t *testing.T) {
 	now := t0.Add(10 * time.Hour)
 	at := func(h int) time.Time { return t0.Add(time.Duration(h) * time.Hour) }
@@ -103,11 +103,25 @@ func TestIdleSinceDefinition(t *testing.T) {
 			i.Lease = &lifecycle.LeaseInfo{Heartbeat: at(8)}
 			return i
 		}, at(8).Add(lifecycle.DefaultStaleAfter)},
-		{"our IDLE: the stored idleSince is not a time of activity", func(i lifecycle.Item) lifecycle.Item {
+		// Not a time of activity, but no earlier than any: every activation,
+		// of every version, removes it, and a v0.55.0 one records no time
+		// (libs#96).
+		{"our IDLE: no earlier than the stored idleSince", func(i lifecycle.Item) lifecycle.Item {
 			i.State, i.StampState = lifecycle.StateIdle, lifecycle.StateIdle
 			i.LastActivityAt, i.IdleSince = at(2), at(5)
 			return i
-		}, at(2)},
+		}, at(5)},
+		{"our IDLE: a later activity than the stored idleSince", func(i lifecycle.Item) lifecycle.Item {
+			i.State, i.StampState = lifecycle.StateIdle, lifecycle.StateIdle
+			i.LastActivityAt, i.IdleSince = at(6), at(5)
+			return i
+		}, at(6)},
+		{"our TEARDOWN, its lease stale", func(i lifecycle.Item) lifecycle.Item {
+			i.State, i.StampState = lifecycle.StateTeardown, lifecycle.StateTeardown
+			i.LastActivityAt, i.IdleSince = at(1), at(2)
+			i.Lease = &lifecycle.LeaseInfo{Heartbeat: at(2)}
+			return i
+		}, at(2).Add(lifecycle.DefaultStaleAfter)},
 		{"an older client's idle observe since", func(lifecycle.Item) lifecycle.Item {
 			i := stamped(lifecycle.StateActive, 2)
 			i.State, i.LastActivityAt, i.IdleSince = lifecycle.StateIdle, at(2), at(5)

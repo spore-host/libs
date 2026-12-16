@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 
 	"github.com/spore-host/libs/footprint"
@@ -656,7 +658,9 @@ func TestIdleCheck(t *testing.T) {
 			if _, _, err := w.backend.Observe(ctx, tags.ToolSpawn, west, false); err != nil {
 				t.Fatal(err)
 			}
-			w.advance(idleFor)
+			// The MarkActive keeps it in use for the mark bound (lifecycle
+			// InUse); it is idle from then.
+			w.advance(lifecycle.DefaultMarkBound + idleFor)
 		}
 		return w
 	}
@@ -681,8 +685,32 @@ func TestIdleCheck(t *testing.T) {
 			t.Errorf("would %v, notes %v", r.WouldDo, r.Notes)
 		}
 	})
-	t.Run("never observed idle", func(t *testing.T) {
+	t.Run("marked active within the bound", func(t *testing.T) {
 		w := setup(t, 0)
+		r := lastmile.Run(ctx, w.opts(visible(false, nil)))
+		if len(r.WouldDo) != 0 || !has(r.Notes, idleKey+": in use: a creator marked it active at 2026-11-16T12:00:00Z") {
+			t.Errorf("would %v, notes %v", r.WouldDo, r.Notes)
+		}
+	})
+	t.Run("never recorded idle, its creator long done", func(t *testing.T) {
+		// Its MarkActive aged out a grace ago: idle from then, by the
+		// readers' timed rules, though nothing recorded it IDLE.
+		w := setup(t, 0)
+		w.advance(lifecycle.DefaultMarkBound + grace + time.Hour)
+		r := lastmile.Run(ctx, w.opts(visible(false, nil)))
+		if k := kinds(r.WouldDo); !reflect.DeepEqual(k[lastmile.KindIdleTeardown], []string{idleKey}) {
+			t.Errorf("would %v, notes %v", r.WouldDo, r.Notes)
+		}
+	})
+	t.Run("no item, but resources: the grace has not started", func(t *testing.T) {
+		w := setup(t, 0)
+		if err := w.fakes[west].PutRaw(lifecycle.TableName, map[string]types.AttributeValue{"pk": sv(lifecycle.ItemKey(tool, west))}); err != nil {
+			t.Fatal(err) // another tool's item keeps the table
+		}
+		if _, err := w.fakes[west].DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: aws.String(lifecycle.TableName),
+			Key: map[string]types.AttributeValue{"pk": sv(idleKey)}}); err != nil {
+			t.Fatal(err)
+		}
 		r := lastmile.Run(ctx, w.opts(visible(false, nil)))
 		if len(r.WouldDo) != 0 || !has(r.Notes, "Observe would start the 24h0m0s grace") {
 			t.Errorf("would %v, notes %v", r.WouldDo, r.Notes)
@@ -728,6 +756,130 @@ func TestIdleCheck(t *testing.T) {
 		}
 	})
 }
+
+// TestIdleCheckTimedRules (libs#96, 4): the idle check judges by lifecycle's
+// InUse and IdleSince, not by the state and the stored idleSince: a
+// creator's live mark or MarkActive on an IDLE item is in use, and so is an
+// older client's ACTIVE, which records no time.
+func TestIdleCheckTimedRules(t *testing.T) {
+	short := 30 * time.Minute // a grace shorter than the mark bound
+	visible := func(o *lastmile.Options) {
+		o.Tool = tags.ToolSpawn
+		o.FullVisibility = true
+		o.Grace = short
+		o.Activity = func(context.Context, string) (bool, error) { return false, nil }
+		o.Patterns = []footprint.NamePattern{footprint.MustPattern("", "spawn-.*")}
+	}
+	key := lifecycle.ItemKey(tags.ToolSpawn, west)
+	cases := []struct {
+		name string
+		make func(t *testing.T, w *world)
+		note string
+	}{
+		{"a live MarkActive on an IDLE item", func(t *testing.T, w *world) {
+			if err := w.backend.MarkActive(ctx, tags.ToolSpawn, west); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := w.backend.Observe(ctx, tags.ToolSpawn, west, false); err != nil { // a backstop that saw no resources yet
+				t.Fatal(err)
+			}
+		}, "in use: a creator marked it active at 2026-11-16T12:00:00Z"},
+		{"a creator's live mark on an IDLE item", func(t *testing.T, w *world) {
+			if _, err := w.backend.Mark(ctx, tags.ToolSpawn, west); err != nil {
+				t.Fatal(err)
+			}
+			// An older backstop's idle Observe (libs v0.55.0), which knows
+			// no marks and leaves them.
+			raw := w.fakes[west].Item(lifecycle.TableName, key)
+			raw["state"], raw["idleSince"] = sv("IDLE"), sv("2026-11-16T12:00:00.000Z")
+			if err := w.fakes[west].PutRaw(lifecycle.TableName, raw); err != nil {
+				t.Fatal(err)
+			}
+		}, "in use: a creator's mark from 2026-11-16T12:00:00Z is live"},
+		{"a creator's mark with no readable time", func(t *testing.T, w *world) {
+			if _, err := w.backend.Mark(ctx, tags.ToolSpawn, west); err != nil {
+				t.Fatal(err)
+			}
+			raw := w.fakes[west].Item(lifecycle.TableName, key)
+			raw["marks"] = &types.AttributeValueMemberM{Value: map[string]types.AttributeValue{"tok": sv("not a time")}}
+			if err := w.fakes[west].PutRaw(lifecycle.TableName, raw); err != nil {
+				t.Fatal(err)
+			}
+		}, "in use: a creator's mark with no time, aged from the activation at 2026-11-16T12:00:00Z, is live"},
+		{"an older client's ACTIVE", func(t *testing.T, w *world) {
+			if err := w.backend.MarkActive(ctx, tags.ToolSpawn, west); err != nil {
+				t.Fatal(err)
+			}
+			raw := w.fakes[west].Item(lifecycle.TableName, key)
+			raw["epoch"] = &types.AttributeValueMemberN{Value: "2"} // a v0.55.0 MarkActive since: no time, no stamp
+			if err := w.fakes[west].PutRaw(lifecycle.TableName, raw); err != nil {
+				t.Fatal(err)
+			}
+			w.advance(2 * lifecycle.DefaultMarkBound)
+		}, "in use: it is ACTIVE from an older client"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			w := newWorld(t)
+			w.report = footprint.NewReport(tags.ToolSpawn, account, t0)
+			res := res("arn:aws:ec2:us-west-2:123456789012:security-group/sg-1", "AWS::EC2::SecurityGroup", west, "spawn-sg", footprint.OwnershipTagged, footprint.ClassResidue)
+			res.Tags = tags.For(tags.ToolSpawn, west, t0, "")
+			w.report.Resources = []footprint.Resource{res}
+			c.make(t, w)
+			w.advance(short + 10*time.Minute) // past the grace, within the mark bound
+			r := lastmile.Run(ctx, w.opts(visible))
+			if len(kinds(r.WouldDo)[lastmile.KindIdleTeardown]) != 0 || !has(r.Notes, key+": "+c.note) {
+				t.Errorf("would %v, notes %v", r.WouldDo, r.Notes)
+			}
+		})
+	}
+}
+
+// TestLockIsNotATeardown (libs#96, 4): a lock (LockIfUnchanged) is a
+// backstop's short exclusion: a live one is reported as a lock, not a
+// teardown in progress, and a stale one is nothing to resume; the idle check
+// then judges the item as it is.
+func TestLockIsNotATeardown(t *testing.T) {
+	w := newWorld(t)
+	if err := w.backend.MarkActive(ctx, tool, west); err != nil {
+		t.Fatal(err)
+	}
+	w.advance(lifecycle.DefaultMarkBound + grace + time.Hour)
+	it, ok, err := w.backend.Get(ctx, tool, west)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.backend.LockIfUnchanged(ctx, tool, west, lifecycle.ExpectOf(it, ok)); err != nil {
+		t.Fatal(err)
+	}
+	r := lastmile.Run(ctx, w.opts())
+	if has(r.Notes, "teardown in progress") || !has(r.Notes, "locked by backstop for its maintenance") || len(kinds(r.WouldDo)[lastmile.KindResumeTeardown]) != 0 {
+		t.Errorf("a live lock: would %v, notes %v", r.WouldDo, r.Notes)
+	}
+
+	w.advance(lifecycle.DefaultStaleAfter + time.Minute)
+	r = lastmile.Run(ctx, w.opts(func(o *lastmile.Options) {
+		o.MinInterval = time.Minute
+		o.FullVisibility = true
+		o.Activity = func(context.Context, string) (bool, error) { return false, nil }
+	}))
+	k := kinds(r.WouldDo)
+	if len(k[lastmile.KindResumeTeardown]) != 0 || !has(r.Notes, "went stale") || !has(r.Notes, "nothing to resume") {
+		t.Errorf("a stale lock: would %v, notes %v", r.WouldDo, r.Notes)
+	}
+	// The lock's heartbeat counts until it went stale (lifecycle IdleSince),
+	// so the idle check, which ran, starts the grace again from then.
+	if !has(r.Notes, lifecycle.ItemKey(tool, west)+": idle for 1m0s of the 24h0m0s grace") {
+		t.Errorf("the idle check after a stale lock: would %v, notes %v", r.WouldDo, r.Notes)
+	}
+	w.advance(time.Minute)
+	r = lastmile.Run(ctx, w.opts(func(o *lastmile.Options) { o.MinInterval = time.Minute }))
+	if !has(r.Notes, "nothing to resume; idle check skipped") {
+		t.Errorf("a stale lock, FullVisibility false: notes %v", r.Notes)
+	}
+}
+
+func sv(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
 
 // --- report mode changes nothing ----------------------------------------------
 
