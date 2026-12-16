@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`lastmile`: the idle check judges by `InUse` and `IdleSince`** (libs#96). It read the state, the holds and the stored `idleSince` instead, so it took an IDLE item with a creator's live mark or a fresh `MarkActive` on it (as an older backstop's idle `Observe` leaves one) for idle, and an ACTIVE item whose creators had all ended for never observed idle. It now reports an item in use, and why, as every reader judges it, and one whose creators all ended as idle from then, recorded IDLE or not.
 - **`lastmile`: a lock is not a teardown.** A live lock (`LockIfUnchanged`, a backstop's short exclusion for its own maintenance) is reported as a lock, not as "teardown in progress", and a stale one as nothing to resume, not as a teardown to resume. With `FullVisibility`, the idle check then judges the item as it is.
 
+### Security
+
+- Build and test with Go 1.26.12: GO-2026-7049 (net/http: an HTTPS proxy's HTTP/2 connection pooled under the target's authority), GO-2026-7051 (net/http: excessive CPU in IDNA processing) and GO-2026-7052 (net/http/httputil: excessive CPU in `ReverseProxy` forwarding many trailers). govulncheck finds all three reachable (from `catalog`, `i18n` and `update`); `main` has failed the scheduled scan since 2026-12-15.
+
 ### Documentation
 
 - `lifecycle`: the comment on how a creator mark with no readable time is aged said from the item's `ActiveAt` or `lastActivityAt`, whichever is later. It is aged from `ActiveAt` only, as the code has done since 0.56.0.
