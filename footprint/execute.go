@@ -141,15 +141,73 @@ const (
 // exist. Execute counts it as success: the resource is gone.
 var ErrNotFound = errors.New("footprint: resource not found")
 
+// RefusalError is a Deleter's refusal of one resource, from Describe or
+// Delete: its own check of the live account says the resource must not be
+// deleted now (it is in use, it is held, it is not the tool's after all).
+// Return it, or an error wrapping it (Refuse makes one).
+//
+// Execute records the step OutcomeRefused with Reason, not OutcomeFailed: it
+// is not in Execute's error, and its Action has no Err. Like every step that
+// does not end with the resource gone, everything it depends on is skipped.
+// Nothing is deleted for it, in either mode.
+//
+// A check the Deleter could not make is not a refusal: return that error,
+// and the step fails (and so does the teardown). If an error both refuses
+// and wraps ErrNotFound, the refusal wins.
+type RefusalError struct {
+	// Reason says why, for the Action's Reason: "in use: 2 live workers".
+	Reason string
+	// Err is an optional cause, for the Deleter's own errors.Is or As (a
+	// tool's ErrInUse). Execute reports Reason, or Err's text when Reason is
+	// empty.
+	Err error
+}
+
+// Refuse returns a *RefusalError with reason: what a Deleter's Describe or
+// Delete returns to refuse a resource.
+func Refuse(reason string) error { return &RefusalError{Reason: reason} }
+
+func (e *RefusalError) Error() string {
+	msg := "footprint: refused"
+	if e.Reason != "" {
+		msg += ": " + e.Reason
+	}
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg
+}
+
+// Unwrap returns Err.
+func (e *RefusalError) Unwrap() error { return e.Err }
+
+// refusal reports whether err is a Deleter's refusal, and its reason.
+func refusal(err error) (string, bool) {
+	var re *RefusalError
+	if !errors.As(err, &re) {
+		return "", false
+	}
+	switch {
+	case re.Reason != "":
+		return re.Reason, true
+	case re.Err != nil:
+		return re.Err.Error(), true
+	}
+	return "no reason given", true
+}
+
 // Deleter reads and deletes resources. Each tool implements it for the
 // resource types it owns; ByType combines per-type implementations.
 type Deleter interface {
 	// Describe returns the resource as it is now: at least its live tags,
-	// and its name, class and ownership if it can tell. It returns an error
-	// wrapping ErrNotFound if the resource is gone.
+	// and its name, class, ownership and StackReleased if it can tell (the
+	// planned values stand for what it leaves empty). It returns an error
+	// wrapping ErrNotFound if the resource is gone. To refuse it on a check
+	// of its own, it returns a *RefusalError (Refuse), or reports the live
+	// class active, which Deletable refuses as in use.
 	Describe(ctx context.Context, r Resource) (Resource, error)
 	// Delete deletes the resource. An error wrapping ErrNotFound counts as
-	// success.
+	// success; a *RefusalError is a refusal, not a failure.
 	Delete(ctx context.Context, r Resource) error
 }
 
@@ -193,10 +251,16 @@ const (
 	OutcomeWouldDelete Outcome = "would-delete"
 	// OutcomeGone: already absent, at the re-check or at the delete.
 	OutcomeGone Outcome = "gone"
-	// OutcomeKept: Deletable refused it as planned.
+	// OutcomeKept: Deletable refused it as planned, by a rule that holds
+	// whether or not anything uses it: it is not the tool's to delete (its
+	// ownership, tags or name), or it is the tool's service, permanent, user
+	// data, or owned by a CloudFormation stack. Teardown leaves it for good.
 	OutcomeKept Outcome = "kept"
-	// OutcomeRefused: Deletable refused it on its live state (its tags or
-	// class changed since the plan was made).
+	// OutcomeRefused: left for now, for its state: it is in use (class
+	// active, as planned or at the re-check); or Deletable refused it on its
+	// live state (its tags or class changed since the plan was made); or the
+	// Deleter refused it, at the re-check or the delete (a *RefusalError).
+	// Reason says which, and why. A later teardown may remove it.
 	OutcomeRefused Outcome = "refused"
 	// OutcomeSkipped: something that depends on it was not removed.
 	OutcomeSkipped Outcome = "skipped"
@@ -222,7 +286,8 @@ type Action struct {
 	Name    string  `json:"name"`
 	Outcome Outcome `json:"outcome"`
 	Reason  string  `json:"reason,omitempty"`
-	// Err is the error behind a failed or stopped step.
+	// Err is the error behind a failed or stopped step. A refused step has
+	// none: its Reason says why.
 	Err error `json:"-"`
 }
 
@@ -255,9 +320,18 @@ func (r *Result) Count(o Outcome) int {
 //     would.
 //
 // A resource that is not found, at the re-check or the delete, counts as
-// removed. A step that fails, or that Deletable refuses, does not stop the
-// run, but every step waiting on it (what it depends on) is skipped. A failed
-// lease.Step stops the run at once; the rest are recorded as not run.
+// removed. A step that fails, that Deletable refuses (kept, or refused when
+// it is in use or its live state changed), or that the Deleter refuses (a
+// *RefusalError from Describe or Delete: refused) does not stop the run, but
+// every step waiting on it (what it depends on) is skipped. Only a failure
+// is an error. A failed lease.Step stops the run at once; the rest are
+// recorded as not run.
+//
+// What the plan classes active is refused unread: Describe is not called for
+// it. A step kept or refused as planned has the plan resource's own Reason
+// when the footprint refused it too and that Reason begins with Deletable's
+// (a tool that appends why the class applies: "in use (active: 2 live
+// workers)"), else Deletable's.
 //
 // Reap mode needs a lease; Report mode may run without one (lease nil), for
 // a footprint command outside any teardown. The returned error joins every
@@ -317,11 +391,18 @@ func runStep(ctx context.Context, plan *Plan, mode Mode, deleter Deleter, lease 
 		a.Outcome, a.Reason = OutcomeSkipped, blockedBy
 		return
 	}
-	if ok, why := Deletable(r, plan.Tool, plan.Patterns); !ok {
-		a.Outcome, a.Reason = OutcomeKept, why
+	if ok, why, inUse := judge(r, plan.Tool, plan.Patterns); !ok {
+		a.Outcome, a.Reason = OutcomeKept, plannedReason(r, why)
+		if inUse {
+			a.Outcome = OutcomeRefused
+		}
 		return
 	}
 	fresh, err := deleter.Describe(ctx, r)
+	if why, ok := refusal(err); ok {
+		a.Outcome, a.Reason = OutcomeRefused, "at the re-check: "+why
+		return
+	}
 	if errors.Is(err, ErrNotFound) {
 		a.Outcome, a.Reason = OutcomeGone, "not found at the re-check"
 		return
@@ -344,7 +425,12 @@ func runStep(ctx context.Context, plan *Plan, mode Mode, deleter Deleter, lease 
 		a.Outcome = OutcomeWouldDelete
 		return
 	}
-	switch err := deleter.Delete(ctx, r); {
+	err = deleter.Delete(ctx, r)
+	if why, ok := refusal(err); ok {
+		a.Outcome, a.Reason = OutcomeRefused, "at the delete: "+why
+		return
+	}
+	switch {
 	case err == nil:
 		a.Outcome = OutcomeDeleted
 	case errors.Is(err, ErrNotFound):
@@ -354,9 +440,19 @@ func runStep(ctx context.Context, plan *Plan, mode Mode, deleter Deleter, lease 
 	}
 }
 
+// plannedReason is why a step is kept or refused as planned: the plan
+// resource's own Reason when its footprint refused it too and the Reason
+// starts with Deletable's why (it says more), else why.
+func plannedReason(r Resource, why string) string {
+	if !r.Deletable && strings.HasPrefix(r.Reason, why) {
+		return r.Reason
+	}
+	return why
+}
+
 // live is the planned resource with what Describe reported overlaid: always
 // the tags (a resource Describe reports untagged is untagged), and the name,
-// class and ownership when Describe sets them.
+// class, ownership and StackReleased when Describe sets them.
 func live(planned, fresh Resource) Resource {
 	r := planned
 	r.Tags = fresh.Tags
@@ -368,6 +464,9 @@ func live(planned, fresh Resource) Resource {
 	}
 	if fresh.Ownership != "" {
 		r.Ownership = fresh.Ownership
+	}
+	if fresh.StackReleased != "" {
+		r.StackReleased = fresh.StackReleased
 	}
 	return r
 }

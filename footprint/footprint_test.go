@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -43,7 +44,7 @@ func TestDeletableTruthTable(t *testing.T) {
 	if ok, why := footprint.Deletable(base, tool, patterns); !ok {
 		t.Fatalf("base resource refused: %s", why)
 	}
-	for _, c := range []footprint.Class{footprint.ClassLitter, footprint.ClassResidue, footprint.ClassActive} {
+	for _, c := range []footprint.Class{footprint.ClassLitter, footprint.ClassResidue} {
 		r := base
 		r.Class = c
 		if ok, why := footprint.Deletable(r, tool, patterns); !ok {
@@ -84,6 +85,31 @@ func TestDeletableTruthTable(t *testing.T) {
 			r.Type, r.Name = "AWS::IAM::ManagedPolicy", footprint.BoundaryPolicyName
 		}), tool, "spawn-instance-boundary"},
 		{"user data", with(func(r *footprint.Resource) { r.Class = footprint.ClassUserData }), tool, "user-data"},
+		{"active", with(func(r *footprint.Resource) { r.Class = footprint.ClassActive }), tool, footprint.ReasonInUse},
+		{"stack-owned", with(func(r *footprint.Resource) { r.Tags[footprint.StackNameTag] = "lagotto" }), tool,
+			"owned by CloudFormation stack lagotto; delete or update the stack"},
+		{"stack-owned, by stack id", with(func(r *footprint.Resource) {
+			r.Tags[footprint.StackIDTag] = "arn:aws:cloudformation:us-west-2:1:stack/lagotto/0f1e2d3c-aaaa-bbbb-cccc-1234567890ab"
+		}), tool, "owned by CloudFormation stack lagotto;"},
+		{"stack-owned residue", with(func(r *footprint.Resource) {
+			r.Class = footprint.ClassResidue
+			r.Tags[footprint.StackNameTag] = "spawn-ttl-reaper-ec2"
+		}), tool, "stack spawn-ttl-reaper-ec2"},
+		// The first rule that fails is the reason: user data says so before
+		// the stack does, and the stack (which outlasts any use) before
+		// "in use".
+		{"stack-owned user data", with(func(r *footprint.Resource) {
+			r.Class = footprint.ClassUserData
+			r.Tags[footprint.StackNameTag] = "lagotto"
+		}), tool, "class user-data"},
+		{"stack-owned and active", with(func(r *footprint.Resource) {
+			r.Class = footprint.ClassActive
+			r.Tags[footprint.StackNameTag] = "lagotto"
+		}), tool, "owned by CloudFormation stack lagotto"},
+		{"stack-owned, no pattern", with(func(r *footprint.Resource) {
+			r.Name = "spawn-q"
+			r.Tags[footprint.StackNameTag] = "lagotto"
+		}), tool, "owned by CloudFormation stack"},
 		{"permanent class", with(func(r *footprint.Resource) { r.Class = footprint.ClassPermanent }), tool, "permanent"},
 		{"no class", with(func(r *footprint.Resource) { r.Class = "" }), tool, "not a known class"},
 		{"unknown class", with(func(r *footprint.Resource) { r.Class = "orphan" }), tool, "not a known class"},
@@ -109,6 +135,82 @@ func TestDeletableTruthTable(t *testing.T) {
 	legacy.Ownership = footprint.OwnershipLegacyName
 	if ok, _ := footprint.Deletable(legacy, tool, patterns); ok {
 		t.Error("legacy-name resource deletable")
+	}
+	// Deletable judges; it does not reclass. A stack-owned or active
+	// resource keeps its class.
+	owned := with(func(r *footprint.Resource) { r.Tags[footprint.StackNameTag] = "lagotto" })
+	if ok, _ := footprint.Deletable(owned, tool, patterns); ok || owned.Class != footprint.ClassResidue {
+		t.Errorf("stack-owned: deletable %v, class %s", ok, owned.Class)
+	}
+}
+
+func TestOwningStack(t *testing.T) {
+	const prodID = "arn:aws:cloudformation:us-west-2:1:stack/lagotto/0f1e2d3c"
+	for label, c := range map[string]struct {
+		tags     map[string]string
+		released string
+		name, id string
+		owner    string
+	}{
+		"no tags":       {nil, "", "", "", ""},
+		"other aws tag": {map[string]string{"aws:cloudformation:logical-id": "Poller"}, "", "", "", ""},
+		"stack name":    {map[string]string{footprint.StackNameTag: "lagotto"}, "", "lagotto", "", "lagotto"},
+		"name and id": {map[string]string{footprint.StackNameTag: "lagotto", footprint.StackIDTag: prodID},
+			"", "lagotto", prodID, "lagotto"},
+		"id only": {map[string]string{footprint.StackIDTag: "arn:aws:cloudformation:us-west-2:1:stack/spawn-ttl-reaper-ec2/uuid"},
+			"", "spawn-ttl-reaper-ec2", "arn:aws:cloudformation:us-west-2:1:stack/spawn-ttl-reaper-ec2/uuid", "spawn-ttl-reaper-ec2"},
+		"id without uuid": {map[string]string{footprint.StackIDTag: "arn:aws:cloudformation:us-west-2:1:stack/lagotto"},
+			"", "lagotto", "arn:aws:cloudformation:us-west-2:1:stack/lagotto", "lagotto"},
+		"unparsable id":    {map[string]string{footprint.StackIDTag: "stack-1234"}, "", "stack-1234", "stack-1234", "stack-1234"},
+		"blank name alone": {map[string]string{footprint.StackNameTag: " "}, "", "", "", ""},
+		// A tool that found the stack gone, or failed, releases the
+		// resource, by the stack's ID or its name.
+		"released by id": {map[string]string{footprint.StackNameTag: "lagotto", footprint.StackIDTag: prodID},
+			prodID, "lagotto", prodID, ""},
+		"released by name": {map[string]string{footprint.StackNameTag: "lagotto", footprint.StackIDTag: prodID},
+			"lagotto", "lagotto", prodID, ""},
+		// A release names the stack it releases: not another stack, nor
+		// another incarnation of the same name.
+		"released, another stack": {map[string]string{footprint.StackNameTag: "lagotto"}, "lagotto-prod", "lagotto", "", "lagotto"},
+		"released, another stack id": {map[string]string{footprint.StackNameTag: "lagotto", footprint.StackIDTag: prodID},
+			"arn:aws:cloudformation:us-west-2:1:stack/lagotto/99999999", "lagotto", prodID, "lagotto"},
+		"released, no stack": {nil, "lagotto", "", "", ""},
+	} {
+		r := footprint.Resource{Tags: c.tags, StackReleased: c.released}
+		name, id, ok := footprint.TaggedStack(r)
+		if name != c.name || id != c.id || ok != (c.name != "") {
+			t.Errorf("%s: TaggedStack = %q, %q, %v; want %q, %q", label, name, id, ok, c.name, c.id)
+		}
+		if got := footprint.OwningStack(r); got != c.owner {
+			t.Errorf("%s: OwningStack = %q, want %q", label, got, c.owner)
+		}
+	}
+	if got := footprint.StackReason("lagotto"); got != "owned by CloudFormation stack lagotto; delete or update the stack" {
+		t.Errorf("StackReason = %q", got)
+	}
+}
+
+func TestDeletableReleasedStack(t *testing.T) {
+	// What a deleted stack retained carries its tags for good; the tool that
+	// found the stack gone releases it, and it is judged as ever.
+	const id = "arn:aws:cloudformation:us-west-2:1:stack/lagotto/1"
+	r := res("arn:aws:sqs:us-west-2:1:lagotto-q", "lagotto-q")
+	r.Tags[footprint.StackNameTag], r.Tags[footprint.StackIDTag] = "lagotto", id
+	if ok, why := footprint.Deletable(r, tool, patterns); ok || why != footprint.StackReason("lagotto") {
+		t.Errorf("stack-owned: %v, %q", ok, why)
+	}
+	r.StackReleased = id
+	if ok, why := footprint.Deletable(r, tool, patterns); !ok {
+		t.Errorf("released: refused: %s", why)
+	}
+	// Released, it is still judged by every other rule.
+	r.Class = footprint.ClassActive
+	if ok, why := footprint.Deletable(r, tool, patterns); ok || why != footprint.ReasonInUse {
+		t.Errorf("released and active: %v, %q", ok, why)
+	}
+	r.Class = footprint.ClassUserData
+	if ok, _ := footprint.Deletable(r, tool, patterns); ok {
+		t.Error("released user data deletable")
 	}
 }
 
@@ -228,12 +330,13 @@ func (d *fakeDeleter) Describe(_ context.Context, r footprint.Resource) (footpri
 	if !ok {
 		return footprint.Resource{}, footprint.ErrNotFound
 	}
-	// Report only what a describe call sees: tags (copied).
+	// Report only what a describe call sees: tags (copied), and the class
+	// and stack release a tool's re-check may judge.
 	cp := map[string]string{}
 	for k, v := range l.Tags {
 		cp[k] = v
 	}
-	return footprint.Resource{ARN: l.ARN, Tags: cp, Class: l.Class}, nil
+	return footprint.Resource{ARN: l.ARN, Tags: cp, Class: l.Class, StackReleased: l.StackReleased}, nil
 }
 
 func (d *fakeDeleter) Delete(_ context.Context, r footprint.Resource) error {
@@ -367,6 +470,8 @@ func TestExecuteRefusesWhatChangedSinceThePlan(t *testing.T) {
 		"made permanent":   func(r *footprint.Resource) { r.Tags[tags.Permanent] = tags.PermanentTrue },
 		"became service":   func(r *footprint.Resource) { r.Tags[tags.Role] = tags.RoleService },
 		"became user data": func(r *footprint.Resource) { r.Class = footprint.ClassUserData },
+		"became active":    func(r *footprint.Resource) { r.Class = footprint.ClassActive },
+		"a stack took it":  func(r *footprint.Resource) { r.Tags[footprint.StackNameTag] = "lagotto" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			rs := []footprint.Resource{res("dep", "lagotto-dep"), res("x", "lagotto-x", "dep"), res("other", "lagotto-other")}
@@ -495,6 +600,312 @@ func TestExecuteKeptResourceProtectsItsDependencies(t *testing.T) {
 	}
 }
 
+func TestExecuteNeverDeletesWhatIsInUse(t *testing.T) {
+	// The idle teardown's invariant: nothing in use is deleted, and the rest
+	// still goes. An active instance is refused (for now: in use), unread,
+	// and keeps its security group, which it uses; a stack-owned function is
+	// kept (for good: the stack's), and keeps its role; the unrelated queue,
+	// and a policy classed residue that only a role in the plan holds, go,
+	// the role first.
+	inst := res("i", "lagotto-i", "sg")
+	inst.Class = footprint.ClassActive
+	fn := res("fn", "lagotto-fn", "fn-role")
+	fn.Tags[footprint.StackNameTag] = "lagotto"
+	rs := []footprint.Resource{
+		res("sg", "lagotto-sg"), inst,
+		res("fn-role", "lagotto-fn-role"), fn,
+		res("q", "lagotto-q"),
+		res("policy", "lagotto-policy"), res("role", "lagotto-role", "policy"),
+	}
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			d := newDeleter(rs...)
+			l, _, _ := claim(t)
+			r, err := footprint.Execute(ctx, plan(t, rs...), mode, d, l)
+			if err != nil {
+				t.Fatalf("keeping what is in use is not an error: %v", err)
+			}
+			gone := footprint.OutcomeDeleted
+			if mode == footprint.ModeReport {
+				gone = footprint.OutcomeWouldDelete
+			}
+			want := map[string]footprint.Outcome{
+				"i": footprint.OutcomeRefused, "sg": footprint.OutcomeSkipped,
+				"fn": footprint.OutcomeKept, "fn-role": footprint.OutcomeSkipped,
+				"q": gone, "role": gone, "policy": gone,
+			}
+			if got := outcomes(r); !reflect.DeepEqual(got, want) {
+				t.Errorf("outcomes = %v, want %v", got, want)
+			}
+			for _, a := range r.Actions {
+				switch a.ARN {
+				case "i":
+					if a.Reason != footprint.ReasonInUse {
+						t.Errorf("active instance refused with reason %q", a.Reason)
+					}
+				case "fn":
+					if a.Reason != footprint.StackReason("lagotto") {
+						t.Errorf("stack-owned function kept with reason %q", a.Reason)
+					}
+				case "sg":
+					if a.Reason != "i depends on it and was refused" {
+						t.Errorf("sg skip reason %q", a.Reason)
+					}
+				}
+			}
+			for _, c := range d.calls {
+				if strings.HasSuffix(c, " i") || strings.HasSuffix(c, " sg") || strings.HasSuffix(c, " fn") || strings.HasSuffix(c, " fn-role") {
+					t.Errorf("%s: what is kept was read or deleted: %v", mode, d.calls)
+					break
+				}
+			}
+		})
+	}
+}
+
+func TestExecuteReleasedStack(t *testing.T) {
+	const id = "arn:aws:cloudformation:us-west-2:1:stack/lagotto/1"
+	stackTags := func(m map[string]string, name, id string) map[string]string {
+		m[footprint.StackNameTag], m[footprint.StackIDTag] = name, id
+		return m
+	}
+	// retained: released as planned, and Describe says nothing of it.
+	retained := res("retained", "lagotto-retained")
+	retained.Tags, retained.StackReleased = stackTags(managed(), "lagotto", id), id
+	// retagged: released as planned, but by the re-check another stack owns
+	// it (imported into it since).
+	retagged := res("retagged", "lagotto-retagged")
+	retagged.Tags, retagged.StackReleased = stackTags(managed(), "lagotto", id), id
+	// imported, judged: untagged as planned; by the re-check a stack owns
+	// it, which Describe reports released (failed). imported: the same,
+	// unreleased.
+	judged, imported := res("judged", "lagotto-judged"), res("imported", "lagotto-imported")
+	rs := []footprint.Resource{retained, retagged, judged, imported}
+	d := newDeleter(rs...)
+	for arn, l := range map[string]footprint.Resource{
+		"retagged": {ARN: "retagged", Class: footprint.ClassResidue, Tags: stackTags(managed(), "ops", "arn:aws:cloudformation:us-west-2:1:stack/ops/2")},
+		"judged":   {ARN: "judged", Class: footprint.ClassResidue, Tags: stackTags(managed(), "ops", "arn:aws:cloudformation:us-west-2:1:stack/ops/2"), StackReleased: "ops"},
+		"imported": {ARN: "imported", Class: footprint.ClassResidue, Tags: stackTags(managed(), "ops", "arn:aws:cloudformation:us-west-2:1:stack/ops/2")},
+	} {
+		d.live[arn] = l
+	}
+	l, _, _ := claim(t)
+	r, err := footprint.Execute(ctx, plan(t, rs...), footprint.ModeReap, d, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]footprint.Outcome{
+		"retained": footprint.OutcomeDeleted, "retagged": footprint.OutcomeRefused,
+		"judged": footprint.OutcomeDeleted, "imported": footprint.OutcomeRefused,
+	}
+	if got := outcomes(r); !reflect.DeepEqual(got, want) {
+		t.Errorf("outcomes = %v, want %v", got, want)
+	}
+	for _, a := range r.Actions {
+		if a.Outcome == footprint.OutcomeRefused && a.Reason != "changed since the plan: "+footprint.StackReason("ops") {
+			t.Errorf("%s: reason %q", a.ARN, a.Reason)
+		}
+	}
+}
+
+func TestExecutePlannedReasonSaysMore(t *testing.T) {
+	// A footprint that appends why the class applies has that reason kept;
+	// one whose verdict is not Deletable's has Deletable's.
+	busy := res("busy", "lagotto-busy")
+	busy.Class, busy.Reason = footprint.ClassActive, "in use (active: 2 live workers)"
+	data := res("data", "lagotto-data")
+	data.Class, data.Reason = footprint.ClassUserData, "a results bucket"
+	stale := res("stale", "lagotto-stale")
+	stale.Class, stale.Deletable, stale.Reason = footprint.ClassActive, true, ""
+	rs := []footprint.Resource{busy, data, stale}
+	r, err := footprint.Execute(ctx, plan(t, rs...), footprint.ModeReport, newDeleter(rs...), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"busy":  "in use (active: 2 live workers)",
+		"data":  "class user-data is never deleted by teardown",
+		"stale": footprint.ReasonInUse,
+	}
+	for _, a := range r.Actions {
+		if a.Reason != want[a.ARN] {
+			t.Errorf("%s: %s, reason %q, want %q", a.ARN, a.Outcome, a.Reason, want[a.ARN])
+		}
+	}
+	if got := outcomes(r); got["busy"] != footprint.OutcomeRefused || got["stale"] != footprint.OutcomeRefused || got["data"] != footprint.OutcomeKept {
+		t.Errorf("outcomes = %v", got)
+	}
+}
+
+// refuser is a Deleter whose own re-check or delete refuses some resources.
+type refuser struct {
+	*fakeDeleter
+	atDescribe map[string]error
+	atDelete   map[string]error
+}
+
+func (r refuser) Describe(ctx context.Context, res footprint.Resource) (footprint.Resource, error) {
+	if err := r.atDescribe[res.ARN]; err != nil {
+		r.calls = append(r.calls, "refuse describe "+res.ARN)
+		return footprint.Resource{}, err
+	}
+	return r.fakeDeleter.Describe(ctx, res)
+}
+
+func (r refuser) Delete(ctx context.Context, res footprint.Resource) error {
+	if err := r.atDelete[res.ARN]; err != nil {
+		r.calls = append(r.calls, "refuse delete "+res.ARN)
+		return err
+	}
+	return r.fakeDeleter.Delete(ctx, res)
+}
+
+var errToolInUse = errors.New("in use")
+
+func TestExecuteDeleterRefusal(t *testing.T) {
+	// Each refused step's dependency is skipped; the refusals are neither
+	// failures nor errors, and say why.
+	rs := []footprint.Resource{
+		res("dep1", "lagotto-dep1"), res("a", "lagotto-a", "dep1"),
+		res("dep2", "lagotto-dep2"), res("b", "lagotto-b", "dep2"),
+		res("c", "lagotto-c"), res("d", "lagotto-d"), res("e", "lagotto-e"),
+		res("f", "lagotto-f"),
+		res("ok", "lagotto-ok"),
+	}
+	for _, mode := range []footprint.Mode{footprint.ModeReport, footprint.ModeReap} {
+		t.Run(string(mode), func(t *testing.T) {
+			fd := newDeleter(rs...)
+			d := refuser{fakeDeleter: fd,
+				atDescribe: map[string]error{
+					"a": footprint.Refuse("in use: 2 live workers"),
+					// Wrapped, and with a tool's own cause.
+					"c": fmt.Errorf("queue lagotto-c: %w", &footprint.RefusalError{Reason: "in use: messages in flight", Err: errToolInUse}),
+					// A cause and no reason: the cause says why.
+					"d": &footprint.RefusalError{Err: errToolInUse},
+					// A refusal that also says not found is a refusal.
+					"e": errors.Join(footprint.ErrNotFound, footprint.Refuse("held")),
+					"f": &footprint.RefusalError{},
+				},
+				atDelete: map[string]error{"b": footprint.Refuse("in use: the proxy came back")},
+			}
+			l, _, _ := claim(t)
+			r, err := footprint.Execute(ctx, plan(t, rs...), mode, d, l)
+			if err != nil {
+				t.Fatalf("a refusal is not an error: %v", err)
+			}
+			want := map[string]footprint.Outcome{
+				"a": footprint.OutcomeRefused, "dep1": footprint.OutcomeSkipped,
+				"c": footprint.OutcomeRefused, "d": footprint.OutcomeRefused,
+				"e": footprint.OutcomeRefused, "f": footprint.OutcomeRefused,
+			}
+			if mode == footprint.ModeReap {
+				// Delete runs only in reap mode, so only there does b's
+				// refusal at the delete happen.
+				want["b"], want["dep2"], want["ok"] = footprint.OutcomeRefused, footprint.OutcomeSkipped, footprint.OutcomeDeleted
+			} else {
+				want["b"], want["dep2"], want["ok"] = footprint.OutcomeWouldDelete, footprint.OutcomeWouldDelete, footprint.OutcomeWouldDelete
+			}
+			if got := outcomes(r); !reflect.DeepEqual(got, want) {
+				t.Errorf("outcomes = %v, want %v", got, want)
+			}
+			reasons := map[string]string{}
+			for _, a := range r.Actions {
+				reasons[a.ARN] = a.Reason
+				if a.Outcome == footprint.OutcomeRefused && a.Err != nil {
+					t.Errorf("%s: refused step has Err %v", a.ARN, a.Err)
+				}
+			}
+			for arn, want := range map[string]string{
+				"a":    "at the re-check: in use: 2 live workers",
+				"dep1": "a depends on it and was refused",
+				"c":    "at the re-check: in use: messages in flight",
+				"d":    "at the re-check: in use",
+				"e":    "at the re-check: held",
+				"f":    "at the re-check: no reason given",
+			} {
+				if reasons[arn] != want {
+					t.Errorf("%s: reason %q, want %q", arn, reasons[arn], want)
+				}
+			}
+			if mode == footprint.ModeReap {
+				if reasons["b"] != "at the delete: in use: the proxy came back" || reasons["dep2"] != "b depends on it and was refused" {
+					t.Errorf("reasons b %q, dep2 %q", reasons["b"], reasons["dep2"])
+				}
+				if got := fd.deletes(); !reflect.DeepEqual(got, []string{"ok"}) {
+					t.Errorf("deleted %v", got)
+				}
+				if _, ok := fd.live["b"]; !ok {
+					t.Error("b was deleted")
+				}
+			}
+			if r.Count(footprint.OutcomeFailed) != 0 {
+				t.Errorf("%d failed", r.Count(footprint.OutcomeFailed))
+			}
+		})
+	}
+}
+
+func TestExecuteLiveActiveIsRefused(t *testing.T) {
+	// A Deleter that reports the live class active, with no error, has the
+	// resource refused by the guard, and its dependency kept.
+	rs := []footprint.Resource{res("sg", "lagotto-sg"), res("i", "lagotto-i", "sg")}
+	d := newDeleter(rs...)
+	live := d.live["i"]
+	live.Class = footprint.ClassActive
+	d.live["i"] = live
+	l, _, _ := claim(t)
+	r, err := footprint.Execute(ctx, plan(t, rs...), footprint.ModeReap, d, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := outcomes(r); got["i"] != footprint.OutcomeRefused || got["sg"] != footprint.OutcomeSkipped {
+		t.Errorf("outcomes = %v", got)
+	}
+	if r.Actions[0].Reason != "changed since the plan: in use" {
+		t.Errorf("reason %q", r.Actions[0].Reason)
+	}
+	if len(d.deletes()) != 0 {
+		t.Errorf("deleted %v", d.deletes())
+	}
+}
+
+func TestRefusalError(t *testing.T) {
+	err := fmt.Errorf("describe: %w", &footprint.RefusalError{Reason: "held", Err: errToolInUse})
+	var re *footprint.RefusalError
+	if !errors.As(err, &re) || re.Reason != "held" {
+		t.Fatalf("As = %v", err)
+	}
+	if !errors.Is(err, errToolInUse) {
+		t.Error("the cause is not in the chain")
+	}
+	if got := err.Error(); got != "describe: footprint: refused: held: in use" {
+		t.Errorf("Error() = %q", got)
+	}
+	if got := footprint.Refuse("in use").Error(); got != "footprint: refused: in use" {
+		t.Errorf("Refuse(...).Error() = %q", got)
+	}
+	if got := (&footprint.RefusalError{}).Error(); got != "footprint: refused" {
+		t.Errorf("empty refusal = %q", got)
+	}
+}
+
+func TestResultJSONSaysWhyARefusal(t *testing.T) {
+	rs := []footprint.Resource{res("a", "lagotto-a")}
+	d := refuser{fakeDeleter: newDeleter(rs...), atDescribe: map[string]error{"a": footprint.Refuse("in use: 1 live worker")}}
+	r, err := footprint.Execute(ctx, plan(t, rs...), footprint.ModeReport, d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"mode":"report","tool":"lagotto","actions":[{"arn":"a","type":"AWS::SQS::Queue","name":"lagotto-a","outcome":"refused","reason":"at the re-check: in use: 1 live worker"}]}`
+	if string(b) != want {
+		t.Errorf("result JSON\n got %s\nwant %s", b, want)
+	}
+}
+
 func TestExecuteArguments(t *testing.T) {
 	p := plan(t, res("a", "lagotto-a"))
 	d := newDeleter()
@@ -572,6 +983,11 @@ func TestReportJSON(t *testing.T) {
 		t.Errorf("resource JSON\n got %s\nwant %s", b, want)
 	}
 
+	r.StackReleased = "arn:aws:cloudformation:us-west-2:1:stack/lagotto/1"
+	b, _ = json.Marshal(r)
+	if !strings.Contains(string(b), `"stack_released":"arn:aws:cloudformation:us-west-2:1:stack/lagotto/1"`) {
+		t.Errorf("resource JSON lacks stack_released: %s", b)
+	}
 	r.DependsOn, r.Tags, r.Deletable = []string{"arn:y"}, map[string]string{"k": "v"}, true
 	rep.Resources, rep.Warnings = []footprint.Resource{r}, []string{"listing S3 failed"}
 	var buf bytes.Buffer
