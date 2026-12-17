@@ -14,9 +14,14 @@
 //
 // The guard is deliberately narrow. A resource is deletable only if it is
 // tagged managed-by=<tool>, its name matches one of the tool's patterns, it
-// is not part of the tool's service machinery or marked permanent, and it is
-// not user data. Resources matched by name alone (ownership legacy-name) are
-// reported, never deleted.
+// is not part of the tool's service machinery or marked permanent, it is not
+// user data, it is not in use (class active), and no CloudFormation stack
+// owns it (a stack the tool found gone or failed releases it:
+// StackReleased). Resources matched by name alone (ownership legacy-name)
+// are reported, never deleted.
+//
+// A Deleter's own re-check can refuse a resource too (Refuse): Execute
+// records that step refused, with the Deleter's reason, and not failed.
 package footprint
 
 import (
@@ -70,7 +75,9 @@ const (
 	ClassPermanent Class = "permanent"
 	// ClassResidue: the tool's own machinery, removable once the tool is idle.
 	ClassResidue Class = "residue"
-	// ClassActive: in use right now.
+	// ClassActive: in use right now. Never deleted: Deletable refuses it,
+	// and Execute then skips everything it depends on. Something in use only
+	// by what the same teardown deletes first is not active (see Deletable).
 	ClassActive Class = "active"
 )
 
@@ -118,6 +125,17 @@ type Resource struct {
 	// was made.
 	Deletable bool   `json:"deletable"`
 	Reason    string `json:"reason"`
+	// StackReleased is set by a tool that read the CloudFormation stack the
+	// resource's tags name (TaggedStack) and found it no longer holds the
+	// resource: the stack is gone, deleted with the resource retained (its
+	// tags stay, and nothing can remove them), or it failed and its delete
+	// can be retried only once the resource is gone (ROLLBACK_COMPLETE,
+	// DELETE_FAILED, ...). It is that stack's ID, or its name, as the tags
+	// carry it. Deletable then judges the resource as if no stack owned it;
+	// one whose tags name another stack is still that stack's. A stack being
+	// deleted still holds what it owns. JSON "stack_released", omitted when
+	// empty.
+	StackReleased string `json:"stack_released,omitempty"`
 	// DependsOn lists the ARNs of resources this one depends on: it must be
 	// deleted before them. JSON "depends_on", always an array.
 	DependsOn []string `json:"-"`

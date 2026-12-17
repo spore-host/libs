@@ -1135,6 +1135,41 @@ func TestNoDeleterPlansAsListed(t *testing.T) {
 	}
 }
 
+func TestInUseIsNotAWouldDelete(t *testing.T) {
+	// What the footprint classes active, what a CloudFormation stack owns, and
+	// what the Deleter's re-check refuses are kept with a note, not deleted
+	// and not warned about; the rest of the scope is still planned.
+	w := newWorld(t)
+	w.claim(west)
+	w.advance(lifecycle.DefaultStaleAfter + time.Minute)
+	w.report.Resources[0].Class = footprint.ClassActive            // the poller
+	w.report.Resources[1].Tags[footprint.StackNameTag] = "lagotto" // the rule
+	extra := res("arn:aws:sqs:us-west-2:123456789012:lagotto-q", "AWS::SQS::Queue", west, "lagotto-q", footprint.OwnershipTagged, footprint.ClassLitter)
+	gone := res("arn:aws:sqs:us-west-2:123456789012:lagotto-done", "AWS::SQS::Queue", west, "lagotto-done", footprint.OwnershipTagged, footprint.ClassLitter)
+	w.report.Resources = append(w.report.Resources, extra, gone)
+	w.del.describe = func(r footprint.Resource) (footprint.Resource, error) {
+		if r.ARN == extra.ARN {
+			return footprint.Resource{}, footprint.Refuse("in use: 3 messages in flight")
+		}
+		return r, nil
+	}
+	r := lastmile.Run(ctx, w.opts())
+	if got := kinds(r.WouldDo)[lastmile.KindDelete]; !reflect.DeepEqual(got, []string{gone.ARN}) {
+		t.Errorf("would delete %v, want only %s", got, gone.ARN)
+	}
+	for _, want := range []string{"refused (in use)", "kept (owned by CloudFormation stack lagotto", "refused (at the re-check: in use: 3 messages in flight)"} {
+		if !has(r.Notes, want) {
+			t.Errorf("notes %v, want one containing %q", r.Notes, want)
+		}
+	}
+	if len(r.Warnings) != 0 {
+		t.Errorf("warnings %v", r.Warnings)
+	}
+	if _, del := w.del.counts(); del != 0 {
+		t.Errorf("%d Delete calls", del)
+	}
+}
+
 // --- errors ------------------------------------------------------------------
 
 func TestErrorsAreWarnings(t *testing.T) {
