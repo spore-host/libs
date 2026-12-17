@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.59.0] - 2026-12-17
+
 ### Added
 
 - **`footprint`: a Deleter can refuse a resource, and `Execute` reports the refusal as one** (libs#99). A `Describe` or `Delete` that returns (or wraps) a `*RefusalError` (`Refuse(reason)`; its optional `Err` carries the tool's own cause, such as its `ErrInUse`) has the step recorded `refused`, with the reason in the serialized `reason` (`at the re-check: …` or `at the delete: …`). Before, a tool's refusal could only be `failed`, with the why in `Err`, which the JSON result leaves out. A refusal is not a failure: it is not in `Execute`'s error and its `Action` has no `Err`; like every step left in place, everything it depends on is skipped. One that also wraps `ErrNotFound` is still a refusal. A tool that relabels its in-use errors after `Execute` (spawn's `teardown.Settle`, calque's `ErrActive`, lagotto's `inventory.ErrInUse`) can return a `RefusalError` instead; until it does, those errors are `failed`, as before.
@@ -636,7 +638,8 @@ of this and earlier tags (`update`, `i18n`, `catalog`, `pricing` packages).
 
 ---
 
-[Unreleased]: https://github.com/spore-host/libs/compare/v0.58.0...HEAD
+[Unreleased]: https://github.com/spore-host/libs/compare/v0.59.0...HEAD
+[0.59.0]: https://github.com/spore-host/libs/compare/v0.58.0...v0.59.0
 [0.58.0]: https://github.com/spore-host/libs/compare/v0.57.0...v0.58.0
 [0.57.0]: https://github.com/spore-host/libs/compare/v0.56.0...v0.57.0
 [0.56.0]: https://github.com/spore-host/libs/compare/v0.55.0...v0.56.0
