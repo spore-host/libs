@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **lifecycle: a writer that makes the table waits for it to accept
+  writes** (#103). A table that has just turned ACTIVE can refuse writes
+  with ResourceNotFound for a few seconds. `SetIdleIfUnchanged` retried at
+  once and gave up on the third not-found ("no table"), and `Observe` gave
+  up on its third. Seen live: `lagotto teardown --plan --mode reap`, in a
+  region whose table the poller had deleted, failed to claim the region and
+  left behind the table it had just made (lagotto#377). Both now retry a
+  write that is refused not-found after `ensureTable` reports the table
+  ready, a table poll (`TablePollInterval`) apart, until `WaitTimeout`. The
+  error then wraps both the not-found and `ErrWaitTimeout`. A not-found no
+  longer counts toward `SetIdleIfUnchanged`'s write attempts. An item the
+  caller expected, gone with its table, is still `ErrChanged`.
+  `MarkActive` and the other creators already waited a table out.
+
 ## [0.59.0] - 2026-12-17
 
 ### Added
