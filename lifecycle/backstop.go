@@ -78,14 +78,19 @@ func (c *Client) ObserveDetail(ctx context.Context, tool tags.Tool, scope string
 		if err == nil && closing == nil {
 			it, _, err = c.get(ctx, a, key)
 		}
-		if isNotFound(err) && missing < 2 {
+		if isNotFound(err) {
 			// No table, or it was deleted under us: create it and observe
-			// again.
+			// again. One that is ready but still refuses the write is
+			// waited for (tableSettling, libs#103).
+			notFound := err
 			missing++
 			madeTable, err := c.ensureTableMade(ctx, a, region, tool, scope, start)
 			o.MadeTable = o.MadeTable || madeTable
 			if err != nil {
 				return o, err
+			}
+			if err := c.tableSettling(ctx, start, missing); err != nil {
+				return o, fmt.Errorf("lifecycle: observe %s: %w (%w)", key, notFound, err)
 			}
 			continue
 		}

@@ -193,6 +193,24 @@ const writeAttempts = 4
 // again waits a poll interval before the next attempt.
 func (c *Client) again(ctx context.Context) error { return c.o.Sleep(ctx, c.o.PollInterval) }
 
+// tableSettling is what a writer does when a write is refused not-found
+// after ensureTable said the table accepts writes: the missing'th time.
+// The first time it returns at once (the table was absent, and has just
+// been made). After that the table is ACTIVE but not yet visible to the
+// write, which a table that has just been made does for a few seconds
+// (seen live: libs#103), so it waits a table poll and returns nil, until
+// Options.WaitTimeout has passed since start, when it returns an error
+// wrapping ErrWaitTimeout.
+func (c *Client) tableSettling(ctx context.Context, start time.Time, missing int) error {
+	if missing <= 1 {
+		return nil
+	}
+	if waited := c.now().Sub(start); waited >= c.o.WaitTimeout {
+		return fmt.Errorf("the table did not accept the write %s after it was ready: %w", waited.Round(time.Second), ErrWaitTimeout)
+	}
+	return c.o.Sleep(ctx, c.o.TablePollInterval)
+}
+
 // Mark records that a creator is running in scope: it sets the creator's
 // mark (marks[token] = the time it commits), as MarkActive activates it, and
 // returns the token for MarkDone. A mark keeps the item in use (InUse) until
@@ -397,12 +415,17 @@ func (c *Client) SetIdleIfUnchanged(ctx context.Context, tool tags.Tool, scope s
 			if e.Exists {
 				return Item{}, fmt.Errorf("lifecycle: set %s idle: the table is gone: %w", key, ErrChanged)
 			}
-			if missing++; missing > 2 {
-				return Item{}, fmt.Errorf("lifecycle: set %s idle: no table: %w", key, err)
-			}
+			notFound := err
 			if err := c.ensureTable(ctx, a, region, tool, scope, start); err != nil {
 				return Item{}, err
 			}
+			missing++
+			if err := c.tableSettling(ctx, start, missing); err != nil {
+				return Item{}, fmt.Errorf("lifecycle: set %s idle: no table: %w (%w)", key, notFound, err)
+			}
+			// A not-found is not a write attempt: the table was not there,
+			// or not yet visible (libs#103).
+			attempt--
 			madeTable = true
 			continue
 		}
