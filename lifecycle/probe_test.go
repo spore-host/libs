@@ -164,3 +164,23 @@ func TestProbeWithNoTable(t *testing.T) {
 		t.Error("ProbeTeardown of the global scope with no control table = nil")
 	}
 }
+
+// TestProbeNowhere: a scope or region the client cannot reach is no answer.
+func TestProbeNowhere(t *testing.T) {
+	ctx := context.Background()
+	e := newEnv(t, func(o *lifecycle.Options) {
+		o.ControlRegion = ""
+		o.DynamoDB = func(r string) (lifecycle.API, error) {
+			if r != region {
+				return nil, errors.New("no client for " + r)
+			}
+			return lifecycletest.New(), nil
+		}
+	})
+	if err := e.c.ProbeTeardown(ctx, tool, lifecycle.ScopeGlobal); err == nil || permission.Denied(err) {
+		t.Errorf("the global scope with no ControlRegion: %v", err)
+	}
+	if err := e.c.ProbeClose(ctx, "eu-west-1"); err == nil || !strings.Contains(err.Error(), "no client for eu-west-1") {
+		t.Errorf("a region with no client: %v", err)
+	}
+}
