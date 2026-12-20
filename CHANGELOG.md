@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.61.0] - 2026-12-20
+
 ### Added
 
 - **`lastmile`: reap mode** (libs#79). `SPORE_LASTMILE=reap` (or `Options.Mode: ModeReap`) now does what report mode reports, instead of reporting with a warning: it resumes a teardown whose holder died (`ClaimIfUnchanged` on the item as read, so whatever changed it since wins), runs the idle check of a tool with no backstop (`FullVisibility`) as its backstop would (Observe, then `ClaimIfUnchanged` with the grace and Activity read again under the lease), removes the residue under the global lease once no item of the tool is left (the global item recorded IDLE as judged, every region read again under the lease, and finished in every case), and closes an empty lifecycle table with `CloseTableIfEmpty`. Every delete goes through `footprint.Execute` in reap mode, so it passes `footprint.Deletable` and the Deleter's live re-check right before it; a name-only legacy match is still reported, never deleted. The 30 s budget and the 6 h rate limit are unchanged. `Result.Did` lists what it did; a `WouldDo` it did not take says why (`not taken: …`). See the package doc, "Reap mode".
@@ -674,7 +676,8 @@ of this and earlier tags (`update`, `i18n`, `catalog`, `pricing` packages).
 
 ---
 
-[Unreleased]: https://github.com/spore-host/libs/compare/v0.60.0...HEAD
+[Unreleased]: https://github.com/spore-host/libs/compare/v0.61.0...HEAD
+[0.61.0]: https://github.com/spore-host/libs/compare/v0.60.0...v0.61.0
 [0.60.0]: https://github.com/spore-host/libs/compare/v0.59.0...v0.60.0
 [0.59.0]: https://github.com/spore-host/libs/compare/v0.58.0...v0.59.0
 [0.58.0]: https://github.com/spore-host/libs/compare/v0.57.0...v0.58.0
