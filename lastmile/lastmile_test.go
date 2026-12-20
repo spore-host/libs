@@ -418,10 +418,25 @@ func TestBudgetTimeoutLeavesResumableState(t *testing.T) {
 		t.Errorf("unstarted scope global recorded: %v", runs[key(lifecycle.ScopeGlobal)])
 	}
 
-	// The next invocation, at once, picks up where this one stopped.
+	// The next invocation, at once, backs off (libs#79): no AWS call.
 	mu.Lock()
 	stuck = false
 	mu.Unlock()
+	calls := w.fakes[east].Calls("GetItem") + w.fakes[west].Calls("GetItem")
+	r = lastmile.Run(ctx, w.opts())
+	if r.Ran || !strings.HasPrefix(r.SkippedReason, "backing off: the run at 2026-11-16T12:00:00Z stopped at "+west+" (budget exceeded); next try at 2026-11-16T13:00:00Z") {
+		t.Fatalf("run right after a cut-off one: ran %v, %q; want backing off", r.Ran, r.SkippedReason)
+	}
+	if got := w.fakes[east].Calls("GetItem") + w.fakes[west].Calls("GetItem"); got != calls {
+		t.Errorf("a run backing off read the lifecycle table %d times", got-calls)
+	}
+	w.advance(lastmile.DefaultRetryAfter - time.Minute)
+	if r := lastmile.Run(ctx, w.opts()); r.Ran {
+		t.Fatalf("run at +59 min was not backing off")
+	}
+
+	// After RetryAfter it picks up where the cut-off run stopped.
+	w.advance(time.Minute)
 	r = lastmile.Run(ctx, w.opts())
 	if !r.Ran {
 		t.Fatalf("resume skipped: %s", r.SkippedReason)
@@ -520,12 +535,28 @@ func TestStaleLeaseIsReportedNotClaimed(t *testing.T) {
 // when its lease is stale, so reap mode cannot resume a teardown with Claim
 // alone. If this starts failing, lifecycle grew a takeover path: update the
 // note.
+//
+// libs#79 settled it: reap mode resumes a stale teardown with
+// ClaimIfUnchanged, which takes a stale TEARDOWN lease over exactly as
+// judged (its token, epoch and last activity), and this pins that too.
 func TestStaleTeardownIsNotDirectlyClaimable(t *testing.T) {
 	w := newWorld(t)
 	w.claim(west)
 	w.advance(lifecycle.DefaultStaleAfter + time.Minute)
-	if _, err := w.client("resumer").Claim(ctx, tool, west, grace); !errors.Is(err, lifecycle.ErrNotClaimable) {
+	resumer := w.client("resumer")
+	if _, err := resumer.Claim(ctx, tool, west, grace); !errors.Is(err, lifecycle.ErrNotClaimable) {
 		t.Errorf("Claim of a stale TEARDOWN item = %v, want ErrNotClaimable", err)
+	}
+	it, ok, err := resumer.Get(ctx, tool, west)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	l, err := resumer.ClaimIfUnchanged(ctx, tool, west, 0, lifecycle.ExpectOf(it, ok))
+	if err != nil {
+		t.Fatalf("ClaimIfUnchanged of a stale TEARDOWN item, as judged = %v; reap mode's resume depends on it", err)
+	}
+	if err := l.Finish(ctx); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1045,10 +1076,11 @@ func sv(v string) types.AttributeValue { return &types.AttributeValueMemberS{Val
 
 // TestReportModeChangesNothing drives every path that would change something
 // (a stale teardown, an idle tool past its grace, residue, an empty table)
-// in one run, in report mode and with reap requested, and checks that not one
-// lifecycle write or Delete call was made.
+// in one run, in report mode, and checks that not one lifecycle write or
+// Delete call was made. (TestReapModeDoesIt drives the same state in reap
+// mode.)
 func TestReportModeChangesNothing(t *testing.T) {
-	for _, mode := range []lastmile.Mode{"", lastmile.ModeReport, lastmile.ModeReap} {
+	for _, mode := range []lastmile.Mode{"", lastmile.ModeReport} {
 		t.Run(string(mode), func(t *testing.T) {
 			w := newWorld(t)
 			w.report.Resources = append(w.report.Resources, invokeRole())
@@ -1079,9 +1111,6 @@ func TestReportModeChangesNothing(t *testing.T) {
 			}))
 			if r.Mode != lastmile.ModeReport {
 				t.Errorf("Result.Mode = %q", r.Mode)
-			}
-			if mode == lastmile.ModeReap && !has(r.Warnings, "libs#79") {
-				t.Errorf("reap request not warned about: %v", r.Warnings)
 			}
 			k := kinds(r.WouldDo)
 			if len(k[lastmile.KindResumeTeardown]) != 1 || len(k[lastmile.KindIdleTeardown]) != 1 || len(k[lastmile.KindCloseTable]) != 1 || len(k[lastmile.KindDelete]) != 3 {

@@ -20,36 +20,149 @@
 //     it can read every one of its activity signals (Options.FullVisibility);
 //     a read that fails counts as activity.
 //
-// # Report mode only, for now
+// # Report mode
 //
-// This release only reports. Run computes what it would do, records each
-// would-action in Result.WouldDo and logs it through Options.Logf, and changes
-// nothing: it makes no Deleter.Delete call and no lifecycle write. In
-// particular it never calls lifecycle.Client.Claim (which writes a lease) or
-// Observe (which writes state and idleSince); it reads with
-// lifecycle.Client.Get and ListItems, and plans with footprint.Execute in
-// footprint.ModeReport, which calls only Deleter.Describe. ModeReap is
-// accepted, so that SPORE_LASTMILE=reap is not an error, but runs as report
-// mode with a warning until libs#79 flips it. Result.Did is always empty.
+// Report mode (the default) computes what reap mode would do, records each
+// would-action in Result.WouldDo, logs it through Options.Logf, and changes
+// nothing: it makes no Deleter.Delete call and no lifecycle write. It never
+// calls lifecycle.Client.Claim (which writes a lease) or Observe (which
+// writes state and idleSince); it reads with lifecycle.Client.Get and
+// ListItems, and plans with footprint.Execute in footprint.ModeReport, which
+// calls only Deleter.Describe. Result.Did is empty.
 //
-// Report mode never calls Observe. For a tool with no backstop it reports
-// what reap mode's writes would do with the item as it is (an idle Observe,
-// then Claim with the grace), and so never a teardown that Claim would
-// refuse. An item with a hold, a creator's live mark or a MarkActive younger
-// than the mark bound is in use, whatever its state says (lifecycle InUse):
-// the idle Observe records nothing over a live mark, and Claim refuses all
-// three. Otherwise the grace runs from the idleSince stored in the item,
-// which the idle Observe keeps and Claim measures; an item with none (an
-// ACTIVE item, however long ago its creators ended, or none at all, with
-// resources in the footprint) has not started its grace, which Observe would
-// start now.
+// For a tool with no backstop it reports what reap mode's writes would do
+// with the item as it is (an idle Observe, then a claim with the grace), and
+// so never a teardown the claim would refuse. An item with a hold, a
+// creator's live mark or a MarkActive younger than the mark bound is in use,
+// whatever its state says (lifecycle InUse): the idle Observe records nothing
+// over a live mark, and the claim refuses all three. Otherwise the grace runs
+// from the idleSince stored in the item, which the idle Observe keeps and the
+// claim measures; an item with none (an ACTIVE item, however long ago its
+// creators ended, or none at all, with resources in the footprint) has not
+// started its grace, which Observe would start now.
 //
-// libs#79 has to settle two things report mode leaves open.
-// lifecycle.Client.Claim refuses an item in state TEARDOWN, so a stale
-// teardown cannot be claimed directly; it is returned to IDLE (with its first
-// idleSince) by an idle Observe, which only a caller that sees every activity
-// signal may make. And reap mode has to call Observe for a tool with no
-// backstop, so it needs the same visibility.
+// # Reap mode
+//
+// Reap mode (libs#79) does it. Each Result.Did is something it did; a
+// Result.WouldDo is something it found due and did not do, with why in its
+// Detail ("not taken: ...").
+//
+//   - A teardown whose holder died is resumed: its stale lease is taken over
+//     with lifecycle.Client.ClaimIfUnchanged on the item exactly as read (a
+//     creator, a backstop or another last mile that changed it since wins;
+//     no grace again for a TEARDOWN item, which was claimed after its grace,
+//     the grace for an IDLE one). Claim itself refuses a TEARDOWN item. A
+//     tool with FullVisibility has Activity read first: live, unreadable or
+//     no Activity at all means no claim, and the item left as it is (its
+//     idleSince and incomplete mark kept); then again under the lease.
+//   - A tool with no backstop (FullVisibility) is observed as its backstop
+//     would: Observe active when an activity signal is live, an idle Observe
+//     (which starts the grace if nothing has) when none is, and, once the
+//     item has been idle for the grace, ClaimIfUnchanged with the grace on
+//     the item as Observe left it, and Activity read again under the lease
+//     (live: the lease is released, activity found; unreadable: it is
+//     suspended, the grace kept).
+//   - The residue is removed under the global lease, once no item of the
+//     tool is left in any scope: the global item, absent as judged, is
+//     recorded IDLE (SetIdleIfUnchanged with an absent Expect, so a creator
+//     that marked the global scope since wins) and claimed at once; every
+//     region's item is read again under the lease (one back keeps the
+//     residue); and the global item is finished in every case, restoring the
+//     absence judged. A claim not made removes the global item again
+//     (lifecycle.Client.RemoveIfUnchanged, unless a creator changed it
+//     since), so that it does not keep the next run from judging the
+//     residue. The lease needs the control region's table: with none, the
+//     residue waits for a backstop or a creator to make it.
+//   - An empty lifecycle table is closed with lifecycle.Client.CloseTableIfEmpty,
+//     which re-checks under its sentinel that no tool's item is left. The
+//     table is the suite's (footprint.ToolShared): no footprint plan deletes
+//     it, and this is the only way it goes.
+//
+// Every delete goes through footprint.Execute in footprint.ModeReap, so it
+// passes footprint.Deletable (the tool's tag, a registered name pattern, and
+// the Deleter's live re-check right before it); a name-only legacy match is
+// reported, never deleted. Execute heartbeats the lease before every delete,
+// counts not found as success, and stops at a lease another caller took.
+//
+// # Claim only what it can finish
+//
+// A lease the caller cannot carry to the end blocks every creator of the
+// scope (MarkActive waits on a live lease) until it goes stale, 20 min. So
+// reap mode claims nothing unless each of these holds, checked in this order
+// before the claim, none of them changing anything. (What reap mode writes
+// before them is the idle teardown's idle Observe, which records the
+// observation as the tool's backstop would and starts the grace, and the
+// residue's fence, recorded once they pass and removed again if its claim is
+// not made.)
+//
+//   - Room in the budget: at least three reserves (a quarter of the budget,
+//     at most 5 s, each) for the claim, the deletes and the lease's end.
+//     It is checked again after the probes, and a last time by the claim
+//     itself.
+//   - A footprint that loaded in full, for this tool and account, with no
+//     warnings: a plan from a partial one would finish the lease over what it
+//     missed. (The residue needs no footprint.)
+//   - Every step of the plan would delete, is gone, or is kept for good (not
+//     in use, refused, or failed at the re-check), and the Deleter, a
+//     footprint.Prober, says the caller may delete each one that would
+//     delete (footprint.Finishable).
+//   - The caller may make every lifecycle write the teardown makes on the
+//     item: the claim, the heartbeats, Suspend or Release, and Finish
+//     (lifecycle.Client.ProbeTeardown). Closing a table is checked the same
+//     way (lifecycle.Client.ProbeClose).
+//
+// The checks are permission probes (package permission): each call the
+// teardown would make, sent in a form that cannot change anything once IAM
+// has let it through. A DynamoDB write goes to the real key with a condition
+// that can never hold, so DynamoDB evaluates IAM for exactly that call and
+// then refuses it (ConditionalCheckFailed: allowed; for the idle record's
+// transaction, a cancellation whose every reason is a failed condition); EC2
+// has DryRun; an IAM, scheduler or Lambda delete goes to a random name that
+// cannot exist (permission.ProbeName), so its own not-found (each probe
+// names the one its service answers) means allowed. IAM's refusal means
+// denied, and anything else (a throttle, a network error, an answer it does
+// not know, another service's not-found, a Deleter that is no Prober, no
+// table to probe) means it cannot tell, and it does not claim. They need no iam:Simulate* permission and see
+// the caller's real policies, including SCPs, permission boundaries and
+// session policies, which a simulation does not all see.
+//
+// What the probes cannot see, and what happens then: a grant only on the
+// tool's exact names, or one conditioned on a resource tag, fails the probe
+// of a random name that the real delete would pass: the claim is refused,
+// which is safe (the backstop or another caller does it). A Deny on the exact
+// name or tag under a broader Allow passes the probe and refuses the real
+// delete: the claim is made, the delete fails, and the lease is given back
+// at once (Suspend), inside the budget, so nothing waits on it; the next
+// try is a backoff away. Probes show up in CloudTrail as refused calls, and a
+// failed conditional write consumes write capacity like any other.
+//
+// The claim itself must not leave a lease behind either. It runs in the
+// budget less two reserves, a throttle tried again a pause apart, and an
+// answer still in flight then is waited for one reserve more. A claim that
+// did not answer with its lease in time may have applied all the same (an
+// error after the write went through, such as a dropped connection; a
+// refusal of its own write met by an SDK retry of one that applied; an
+// answer that came late; none at all): unless it was refused on the item as
+// read, the lease is looked for (lifecycle.Client.AdoptLease, only this
+// Client's own) and given back, Suspend for a resume or an idle teardown and
+// Finish for the residue's fence, on Run's own context uncancelled.
+//
+// Once claimed, a teardown never leaves a live lease behind it. The deletes,
+// and the reads made again under the lease, run in the budget less the
+// reserve, and the lease ends on Run's own context uncancelled, for at most
+// the reserve, so a run its budget or its caller cut off still gives it
+// back: Finish when every step is deleted, gone or kept; Release when nothing
+// was deleted and a step was refused, or Activity reads live under the lease
+// (something is in use, which restarts the grace); Suspend otherwise (IDLE,
+// incomplete, its grace kept, for the backstop or a later run to resume). A
+// lease lost along the way is left to its new holder. Only a lease end that
+// fails three times, or a claim whose answer never came and that applied
+// after the run, stays live, until it goes stale, with a warning.
+//
+// Options.NoTeardown lists scopes whose teardown is the tool's own (lagotto
+// tears its account-wide resources down itself, with checks Run does not
+// make): Run reports a stale lease there and leaves it, and makes no idle
+// check, in either mode.
 //
 // # Never in the way
 //
@@ -62,8 +175,13 @@
 //     account and scope, so most invocations do nothing but read a small
 //     local file.
 //   - It stops after Options.Budget (30 s), even if a callback ignores its
-//     context. A scope it did not finish is not stamped, so the next
-//     invocation picks it up where this one stopped.
+//     context. A scope it did not finish is not stamped, so a later
+//     invocation picks it up where this one stopped: no sooner than
+//     Options.RetryAfter (1 h) after the attempt, so an account whose check
+//     never fits the budget holds one command an hour at most, not every
+//     one.
+//   - Due says, from the state file alone, whether Run has anything to do,
+//     so a tool can skip building its clients when it has not.
 //
 // # The state file
 //
@@ -94,7 +212,9 @@
 // checked to the end; a scope is due when it has none, or it is at least
 // MinInterval old (or in the future, after a clock change). last_attempt is
 // when a run last started on it, and incomplete says why that run did not
-// finish.
+// finish. While any scope of the tool and account is incomplete from an
+// attempt less than RetryAfter old, the whole run backs off (an attempt in
+// the future, after a clock change, does not count).
 //
 // # Scopes
 //
@@ -117,10 +237,12 @@
 // commands that must stay silent or fast and for which a cleanup check makes
 // no sense: completion, version, help, and the tool's own footprint and
 // teardown commands. Gate it on SPORE_LASTMILE (EnvVar), read with
-// ModeFromEnv: off disables it, report (the default, also used for an unset
-// or unknown value) reports, and reap is reserved for libs#79. A tool may
-// also expose the same switch in its config file through libs/sporeconfig;
-// the env var wins.
+// ModeFromEnv (off disables it, report reports, reap reaps; unset or unknown
+// is report) or, for a tool whose default is reap, ModeFromEnvDefault(ModeReap)
+// (unset is reap; an unknown value is still report: a typo never reaps). A
+// tool may also expose the same switch in its config file through
+// libs/sporeconfig; the env var wins. Call Due first, and skip the rest
+// when it says no.
 //
 // Pass:
 //
@@ -129,8 +251,11 @@
 //     resources in or is configured for, not only this command's region.
 //   - Lifecycle: the tool's lifecycle.Client, with ControlRegion set.
 //   - Footprint: the function behind `<tool> footprint -o json`, and its
-//     Deleter and Patterns. Run uses them to say what a resumed teardown
-//     would delete; Deleter.Describe is called, Delete never is.
+//     Deleter and Patterns. Report mode calls only Deleter.Describe; reap
+//     mode needs a Deleter that is also a footprint.Prober, or it claims
+//     nothing.
+//   - NoTeardown: the scopes the tool tears down itself (lagotto: every
+//     region, whose pollers own them, and the global scope).
 //   - Residue: lagotto passes its shared invoke role (and anything else that
 //     outlives its regional teardowns); spawn and calque pass what they share
 //     across scopes, or nothing.
@@ -148,7 +273,7 @@
 //
 //	func lastMile(ctx context.Context, cfg aws.Config, account string) {
 //		mode := lastmile.ModeFromEnv()
-//		if mode == lastmile.ModeOff {
+//		if ok, _ := lastmile.Due(lastmile.Options{Tool: tags.ToolLagotto, Account: account, Mode: mode}); !ok {
 //			return
 //		}
 //		res := lastmile.Run(ctx, lastmile.Options{

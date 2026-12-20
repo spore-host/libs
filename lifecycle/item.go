@@ -328,6 +328,12 @@ type NotClaimableError struct {
 	Tool   tags.Tool
 	Scope  string
 	Reason string
+	// Sent is true when the claim's conditional write was sent and refused
+	// on its condition, rather than refused on the item as read: that write
+	// changed nothing, but an earlier attempt of the same request, retried
+	// by the SDK after its answer was lost, may have applied. A caller that
+	// must leave no lease behind then looks for its own (AdoptLease).
+	Sent bool
 }
 
 func (e *NotClaimableError) Error() string {

@@ -11,6 +11,7 @@ import (
 	"github.com/aws/smithy-go"
 
 	"github.com/spore-host/libs/lifecycle"
+	"github.com/spore-host/libs/tags"
 )
 
 func (e *env) read(scope string) (lifecycle.Item, bool) {
@@ -416,7 +417,7 @@ func TestClaimIfUnchanged(t *testing.T) {
 	}
 	// Expected absent, but there: changed.
 	var nc *lifecycle.NotClaimableError
-	if _, err := e.c.ClaimIfUnchanged(ctx, tool, lifecycle.ScopeGlobal, 0, lifecycle.Expect{}); !errors.As(err, &nc) || nc.Reason != "changed since it was judged" {
+	if _, err := e.c.ClaimIfUnchanged(ctx, tool, lifecycle.ScopeGlobal, 0, lifecycle.Expect{}); !errors.As(err, &nc) || nc.Reason != "changed since it was judged" || nc.Sent {
 		t.Errorf("expected absent: %v", err)
 	}
 	creator := e.client("a creator")
@@ -721,5 +722,103 @@ func TestRemoveHoldIdleFails(t *testing.T) {
 	}
 	if it, _ := e3.read(region); len(it.Marks) != 1 || it.Marks[0].Token != "legacy" || !it.Marks[0].At.IsZero() {
 		t.Errorf("a mark with no time: %+v", it.Marks)
+	}
+}
+
+// TestRemoveIfUnchanged (libs#79 review): the item a caller made only to
+// fence its own work goes again, exactly as it was made; any change since (a
+// creator's MarkActive, a hold, a lease) keeps it, with ErrChanged; one gone
+// already is nil; and only an item with no lease can be asked for.
+func TestRemoveIfUnchanged(t *testing.T) {
+	ctx := context.Background()
+	fence := func(e *env) lifecycle.Item {
+		it, err := e.c.SetIdleIfUnchanged(ctx, tool, lifecycle.ScopeGlobal, lifecycle.Expect{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return it
+	}
+	t.Run("unchanged: removed", func(t *testing.T) {
+		e := newEnv(t)
+		it := fence(e)
+		if err := e.c.RemoveIfUnchanged(ctx, tool, lifecycle.ScopeGlobal, lifecycle.ExpectOf(it, true)); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := e.read(lifecycle.ScopeGlobal); ok {
+			t.Error("the item is still there")
+		}
+		// Gone already: nil, and still nothing there.
+		if err := e.c.RemoveIfUnchanged(ctx, tool, lifecycle.ScopeGlobal, lifecycle.ExpectOf(it, true)); err != nil {
+			t.Errorf("gone already: %v", err)
+		}
+	})
+	for name, change := range map[string]func(e *env) error{
+		"a creator marked it active": func(e *env) error { return e.client("creator").MarkActive(ctx, tool, lifecycle.ScopeGlobal) },
+		"a hold": func(e *env) error {
+			return e.client("holder").AddHold(ctx, tool, lifecycle.ScopeGlobal, tags.ToolSpawn)
+		},
+		"a lease taken": func(e *env) error {
+			it, _ := e.read(lifecycle.ScopeGlobal)
+			_, err := e.client("other").ClaimIfUnchanged(ctx, tool, lifecycle.ScopeGlobal, 0, lifecycle.ExpectOf(it, true))
+			return err
+		},
+	} {
+		t.Run(name+": kept, ErrChanged", func(t *testing.T) {
+			e := newEnv(t)
+			it := fence(e)
+			e.advance(time.Second)
+			if err := change(e); err != nil {
+				t.Fatal(err)
+			}
+			before, _ := e.read(lifecycle.ScopeGlobal)
+			if err := e.c.RemoveIfUnchanged(ctx, tool, lifecycle.ScopeGlobal, lifecycle.ExpectOf(it, true)); !errors.Is(err, lifecycle.ErrChanged) {
+				t.Errorf("RemoveIfUnchanged = %v, want ErrChanged", err)
+			}
+			if after, ok := e.read(lifecycle.ScopeGlobal); !ok || after.State != before.State || after.Epoch != before.Epoch {
+				t.Errorf("the item changed: %+v, %v", after, ok)
+			}
+		})
+	}
+	t.Run("an item with a lease, or none, cannot be asked for", func(t *testing.T) {
+		e := newEnv(t)
+		it := fence(e)
+		for _, x := range []lifecycle.Expect{{}, {Exists: true, Epoch: it.Epoch, State: lifecycle.StateTeardown, LeaseToken: "t"}} {
+			if err := e.c.RemoveIfUnchanged(ctx, tool, lifecycle.ScopeGlobal, x); err == nil || errors.Is(err, lifecycle.ErrChanged) {
+				t.Errorf("RemoveIfUnchanged(%+v) = %v", x, err)
+			}
+		}
+		if _, ok := e.read(lifecycle.ScopeGlobal); !ok {
+			t.Error("the item was removed")
+		}
+	})
+	t.Run("a write that fails is its error, and no table is nil", func(t *testing.T) {
+		e := newEnv(t)
+		it := fence(e)
+		e.fakes[control].Err = func(op string, _ any) error {
+			if op == "DeleteItem" {
+				return &smithy.GenericAPIError{Code: "ThrottlingException", Message: "slow down"}
+			}
+			return nil
+		}
+		if err := e.c.RemoveIfUnchanged(ctx, tool, lifecycle.ScopeGlobal, lifecycle.ExpectOf(it, true)); err == nil || errors.Is(err, lifecycle.ErrChanged) {
+			t.Errorf("throttled: %v", err)
+		}
+		e.fakes[control].Err = func(op string, _ any) error {
+			if op == "DeleteItem" {
+				return &types.ResourceNotFoundException{Message: aws.String("no table")}
+			}
+			return nil
+		}
+		if err := e.c.RemoveIfUnchanged(ctx, tool, lifecycle.ScopeGlobal, lifecycle.ExpectOf(it, true)); err != nil {
+			t.Errorf("no table: %v", err)
+		}
+	})
+}
+
+func TestRemoveIfUnchangedNowhere(t *testing.T) {
+	e := newEnv(t)
+	x := lifecycle.Expect{Exists: true, State: lifecycle.StateIdle}
+	if err := e.c.RemoveIfUnchanged(context.Background(), tool, "", x); err == nil || errors.Is(err, lifecycle.ErrChanged) {
+		t.Errorf("no scope: %v", err)
 	}
 }
