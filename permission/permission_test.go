@@ -14,16 +14,31 @@ import (
 func apiErr(code string) error { return &smithy.GenericAPIError{Code: code, Message: "m"} }
 
 func TestClassify(t *testing.T) {
-	allowed := []string{"ConditionalCheckFailedException", "TransactionCanceledException", "DryRunOperation",
-		"NoSuchEntity", "ResourceNotFoundException", "NoSuchBucket", "NotFound"}
-	for _, code := range allowed {
-		if err := permission.Classify(fmt.Errorf("op: %w", apiErr(code))); err != nil {
-			t.Errorf("%s = %v, want allowed (nil)", code, err)
+	// Allowed: the code the probe named, and only that one.
+	for _, code := range []string{"ConditionalCheckFailedException", "DryRunOperation", "NoSuchEntity", "ResourceNotFoundException"} {
+		if err := permission.Classify(fmt.Errorf("op: %w", apiErr(code)), "Other", code); err != nil {
+			t.Errorf("%s, named = %v, want allowed (nil)", code, err)
+		}
+		// Not named, it proves nothing: no code is allowed for every probe.
+		for _, named := range [][]string{nil, {"Other"}, {""}} {
+			got := permission.Classify(apiErr(code), named...)
+			if got == nil || permission.Denied(got) || !strings.Contains(got.Error(), "cannot tell") {
+				t.Errorf("%s, naming %q = %v, want cannot tell", code, named, got)
+			}
+		}
+	}
+	// S3 answers NoSuchBucket before it authorizes; SNS, SQS and the rest's
+	// not-founds are no answer unless a probe names them.
+	for _, code := range []string{"NoSuchBucket", "NoSuchKey", "NotFound", "NotFoundException",
+		"AWS.SimpleQueueService.NonExistentQueue", "QueueDoesNotExist", "TransactionCanceledException"} {
+		if got := permission.Classify(apiErr(code), "ConditionalCheckFailedException", "ResourceNotFoundException"); got == nil || permission.Denied(got) {
+			t.Errorf("%s = %v, want cannot tell", code, got)
 		}
 	}
 	denied := []string{"AccessDenied", "AccessDeniedException", "UnauthorizedOperation", "AuthorizationError"}
 	for _, code := range denied {
-		err := permission.Classify(apiErr(code))
+		// A refusal is a refusal even when a probe named its code.
+		err := permission.Classify(apiErr(code), code)
 		if !permission.Denied(err) || !errors.Is(err, permission.ErrDenied) {
 			t.Errorf("%s = %v, want denied", code, err)
 		}
@@ -40,7 +55,7 @@ func TestClassify(t *testing.T) {
 		}
 	}
 	// A probe that succeeded proved nothing.
-	if err := permission.Classify(nil); !errors.Is(err, permission.ErrNoAnswer) || permission.Denied(err) {
+	if err := permission.Classify(nil, "NoSuchEntity"); !errors.Is(err, permission.ErrNoAnswer) || permission.Denied(err) {
 		t.Errorf("Classify(nil) = %v, want ErrNoAnswer", err)
 	}
 }

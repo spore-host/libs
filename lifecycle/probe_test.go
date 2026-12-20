@@ -107,6 +107,11 @@ func TestProbeAnswers(t *testing.T) {
 		{"Finish denied", "DeleteItem", apiErr("AccessDeniedException"), true},
 		{"throttled", "UpdateItem", apiErr("ThrottlingException"), false},
 		{"network", "DeleteItem", errors.New("connection reset"), false},
+		{"a not-found the probe did not name", "UpdateItem", apiErr("NoSuchBucket"), false},
+		{"a transaction cancelled by a conflict", "TransactWriteItems", &types.TransactionCanceledException{
+			CancellationReasons: []types.CancellationReason{{Code: aws.String("ConditionalCheckFailed")}, {Code: aws.String("TransactionConflict")}}}, false},
+		{"a transaction cancelled with no failed condition", "TransactWriteItems", &types.TransactionCanceledException{
+			CancellationReasons: []types.CancellationReason{{Code: aws.String("None")}, {Code: aws.String("None")}}}, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -145,16 +150,73 @@ func TestProbeAnswers(t *testing.T) {
 	}
 }
 
+// TestProbeAnswerCodes (libs#79 review): each probe counts only its own
+// answer as allowed: a transaction whose every reason is a failed condition
+// or none, a conditional write's ConditionalCheckFailedException, and
+// DeleteTable's ResourceNotFoundException. The same codes on another probe
+// cannot be told.
+func TestProbeAnswerCodes(t *testing.T) {
+	ctx := context.Background()
+	reasons := func(codes ...string) error {
+		var rs []types.CancellationReason
+		for _, c := range codes {
+			rs = append(rs, types.CancellationReason{Code: aws.String(c)})
+		}
+		return &types.TransactionCanceledException{CancellationReasons: rs}
+	}
+	ccf := &types.ConditionalCheckFailedException{Message: aws.String("ccf")}
+	notFound := &types.ResourceNotFoundException{Message: aws.String("no table")}
+	for _, c := range []struct {
+		name  string
+		op    string
+		err   error
+		close bool
+		ok    bool
+	}{
+		{"both conditions failed", "TransactWriteItems", reasons("ConditionalCheckFailed", "ConditionalCheckFailed"), false, true},
+		{"one failed, one not reached", "TransactWriteItems", reasons("None", "ConditionalCheckFailed"), false, true},
+		{"one failed, one with no code", "TransactWriteItems", reasons("ConditionalCheckFailed", ""), false, true},
+		{"a transaction answered a single write's code", "TransactWriteItems", ccf, false, false},
+		{"a transaction cancelled for a validation error", "TransactWriteItems", reasons("ConditionalCheckFailed", "ValidationError"), false, false},
+		{"the claim's UpdateItem answered a cancellation", "UpdateItem", reasons("ConditionalCheckFailed"), false, false},
+		{"DeleteTable answered a failed condition", "DeleteTable", ccf, true, false},
+		{"DeleteTable answered not-found", "DeleteTable", notFound, true, true},
+		{"the sentinel's PutItem answered a cancellation", "PutItem", reasons("ConditionalCheckFailed"), true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			if err := e.c.MarkActive(ctx, tool, region); err != nil {
+				t.Fatal(err)
+			}
+			e.fakes[region].Err = func(op string, _ any) error {
+				if op == c.op {
+					return c.err
+				}
+				return nil
+			}
+			var err error
+			if c.close {
+				err = e.c.ProbeClose(ctx, region)
+			} else {
+				err = e.c.ProbeTeardown(ctx, tool, region)
+			}
+			if (err == nil) != c.ok || permission.Denied(err) {
+				t.Errorf("probe = %v, want allowed %v (and never denied)", err, c.ok)
+			}
+		})
+	}
+}
+
 // TestProbeWithNoTable: a teardown there would have to make the table, which
 // no probe can check: cannot tell, and no table is made.
 func TestProbeWithNoTable(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 	err := e.c.ProbeTeardown(ctx, tool, region)
-	if err == nil || permission.Denied(err) || !strings.Contains(err.Error(), "no "+lifecycle.TableName+" table") {
+	if err == nil || permission.Denied(err) || !errors.Is(err, lifecycle.ErrNoTable) || !strings.Contains(err.Error(), "no "+lifecycle.TableName+" table") {
 		t.Errorf("ProbeTeardown with no table = %v", err)
 	}
-	if err := e.c.ProbeClose(ctx, region); err == nil || permission.Denied(err) {
+	if err := e.c.ProbeClose(ctx, region); err == nil || permission.Denied(err) || !errors.Is(err, lifecycle.ErrNoTable) {
 		t.Errorf("ProbeClose with no table = %v", err)
 	}
 	if n := e.fakes[region].Calls("CreateTable"); n != 0 {

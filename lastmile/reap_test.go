@@ -289,7 +289,7 @@ func TestReapRefusesWhatItCannotFinish(t *testing.T) {
 }
 
 // TestReapNeedsRoomInTheBudget: a claim is made only with room for the
-// deletes and the lease's end (two reserves) left.
+// claim, the deletes and the lease's end (three reserves) left.
 func TestReapNeedsRoomInTheBudget(t *testing.T) {
 	w := newWorld(t)
 	w.stale()

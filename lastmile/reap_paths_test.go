@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,8 +28,9 @@ const impossibleCond = "attribute_exists(#pk) AND attribute_not_exists(#pk)"
 
 // writeKind names a lifecycle write as these tests fail it: "probe" (a
 // permission probe: the impossible condition, or DeleteTable on a probe
-// name), "claim", "step" (a lease heartbeat), "finish", "sentinel" (the
-// table close's), or "" for any other.
+// name), "claim", "step" (a lease heartbeat), "finish", "remove" (the
+// residue's fence, RemoveIfUnchanged), "sentinel" (the table close's), or ""
+// for any other.
 func writeKind(op string, in any) string {
 	var cond, upd string
 	switch v := in.(type) {
@@ -62,6 +64,8 @@ func writeKind(op string, in any) string {
 		return "step"
 	case op == "DeleteItem" && cond == "#lease.#token = :token":
 		return "finish"
+	case op == "DeleteItem" && strings.HasSuffix(cond, "AND attribute_not_exists(#holds)"):
+		return "remove"
 	case op == "PutItem" && strings.Contains(cond, "#since >= :stale"):
 		return "sentinel"
 	}
@@ -139,21 +143,75 @@ func TestReapResumeFailures(t *testing.T) {
 			t.Errorf("notes %v, warnings %v", r.Notes, r.Warnings)
 		}
 	})
-	for name, active := range map[string]func(context.Context, string) (bool, error){
-		"activity found under the lease": func(context.Context, string) (bool, error) { return true, nil },
-		"no Activity to read":            nil,
+	// Before the claim (libs#79 review): activity live, unreadable, or no
+	// Activity at all means no claim, and the crashed teardown is left
+	// exactly as it was: not ACTIVE, its idleSince and incomplete kept.
+	for name, c := range map[string]struct {
+		active func(context.Context, string) (bool, error)
+		why    string
+	}{
+		"activity live":           {func(context.Context, string) (bool, error) { return true, nil }, "not claimed: in use: its activity signals read live"},
+		"activity cannot be read": {func(context.Context, string) (bool, error) { return false, errors.New("ec2: throttled") }, "not claimed: cannot tell whether it is in use: activity read failed: ec2: throttled"},
+		"no Activity to read":     {nil, "not claimed: FullVisibility is set but Activity is nil"},
 	} {
-		t.Run("FullVisibility, "+name+": released, nothing deleted", func(t *testing.T) {
+		t.Run("FullVisibility, "+name+" before the claim: not claimed, left as it was", func(t *testing.T) {
 			w := newWorld(t)
 			w.stale()
+			before := w.raw(west, west)
 			d := newReaper(w)
 			r := lastmile.Run(ctx, w.opts(reap(d), func(o *lastmile.Options) {
-				o.FullVisibility, o.Activity = true, active
+				o.FullVisibility, o.Activity = true, c.active
+			}))
+			if !reflect.DeepEqual(w.raw(west, west), before) || len(d.deletes()) != 0 || len(d.probes()) != 0 {
+				t.Errorf("the item changed, or deleted %v, probed %v", d.deletes(), d.probes())
+			}
+			if !has(r.Notes, "us-west-2: "+c.why) || !hasAction(r.WouldDo, lastmile.KindResumeTeardown, "not taken: ") {
+				t.Errorf("notes %v, would %v, warnings %v", r.Notes, r.WouldDo, r.Warnings)
+			}
+		})
+	}
+	// Under the lease: live activity releases (activity found), and an
+	// activity read that fails suspends (cannot tell: the grace kept).
+	for name, c := range map[string]struct {
+		under func(context.Context) (bool, error)
+		state lifecycle.State
+		note  string
+	}{
+		"activity found under the lease: released": {func(context.Context) (bool, error) { return true, nil }, lifecycle.StateActive, key + ": lease released: activity under the lease"},
+		"activity unreadable under the lease: suspended": {func(context.Context) (bool, error) { return false, errors.New("ec2: timeout") }, lifecycle.StateIdle,
+			key + ": lease suspended: the activity could not be read under the lease"},
+	} {
+		t.Run("FullVisibility, "+name+", nothing deleted", func(t *testing.T) {
+			w := newWorld(t)
+			w.stale()
+			it0, _ := w.item(west)
+			d := newReaper(w)
+			var mu sync.Mutex
+			reads := 0
+			r := lastmile.Run(ctx, w.opts(reap(d), func(o *lastmile.Options) {
+				o.FullVisibility = true
+				o.Activity = func(actx context.Context, sc string) (bool, error) {
+					if sc != west {
+						return true, nil
+					}
+					mu.Lock()
+					reads++
+					n := reads
+					mu.Unlock()
+					if n == 1 {
+						return false, nil
+					}
+					return c.under(actx)
+				}
 			}))
 			it, _ := w.item(west)
-			if len(d.deletes()) != 0 || it.Lease != nil || !has(r.Notes, key+": lease released") {
+			if len(d.deletes()) != 0 || it.Lease != nil || it.State != c.state || !has(r.Notes, c.note) {
 				t.Errorf("deleted %v, item %+v, notes %v, warnings %v", d.deletes(), it, r.Notes, r.Warnings)
 			}
+			if c.state == lifecycle.StateIdle && (!it.Incomplete || !it.IdleSince.Equal(it0.IdleSince)) {
+				t.Errorf("item %+v: want incomplete, the grace kept", it)
+			}
+			w.creatorDoesNotWait(west)
 		})
 	}
 }
@@ -268,15 +326,61 @@ func TestReapResidueFailures(t *testing.T) {
 			t.Errorf("warnings %v, deleted %v", r.Warnings, d.deletes())
 		}
 	})
-	t.Run("the claim fails after the fence: the fence is said to be left", func(t *testing.T) {
+	t.Run("the claim fails after the fence: the fence is removed", func(t *testing.T) {
 		w, d := setup(t)
 		w.failWrites(east, "claim", throttled)
 		r := lastmile.Run(ctx, w.opts(residue(d)))
-		if !has(r.Warnings, "residue: "+global+" is left IDLE with no lease") || len(d.deletes()) != 0 {
+		if !has(r.Warnings, global+": claim: ") || len(d.deletes()) != 0 ||
+			!has(r.Notes, "residue: "+global+", recorded IDLE to fence the residue, is removed") {
+			t.Errorf("notes %v, warnings %v, deleted %v", r.Notes, r.Warnings, d.deletes())
+		}
+		if it, ok := w.item(lifecycle.ScopeGlobal); ok {
+			t.Errorf("the fence is left: %+v", it)
+		}
+		// So the next run judges the residue again, and removes it.
+		w.advance(lastmile.DefaultMinInterval + time.Minute)
+		w.fakes[east].Err = nil
+		lastmile.Run(ctx, w.opts(residue(d)))
+		if got := d.deletes(); len(got) != 1 || got[0] != invokeRole().ARN {
+			t.Errorf("the next run deleted %v", got)
+		}
+	})
+	t.Run("the fence cannot be removed either: said to be left", func(t *testing.T) {
+		w, d := setup(t)
+		w.fakes[east].Err = func(op string, in any) error {
+			if k := writeKind(op, in); k == "claim" || k == "remove" {
+				return throttled
+			}
+			return nil
+		}
+		r := lastmile.Run(ctx, w.opts(residue(d)))
+		if !has(r.Warnings, "residue: "+global+", recorded IDLE to fence the residue, could not be removed") || len(d.deletes()) != 0 {
 			t.Errorf("warnings %v, deleted %v", r.Warnings, d.deletes())
 		}
 		if it, ok := w.item(lifecycle.ScopeGlobal); !ok || it.State != lifecycle.StateIdle || it.Lease != nil {
 			t.Errorf("global item %+v, %v", it, ok)
+		}
+	})
+	t.Run("a creator changes the fence before it is removed: left to the creator", func(t *testing.T) {
+		w, d := setup(t)
+		w.fakes[east].Err = func(op string, in any) error {
+			switch writeKind(op, in) {
+			case "claim":
+				return throttled
+			case "remove":
+				w.fakes[east].Err = nil
+				if err := w.client("creator").MarkActive(ctx, tool, lifecycle.ScopeGlobal); err != nil {
+					t.Error(err)
+				}
+			}
+			return nil
+		}
+		r := lastmile.Run(ctx, w.opts(residue(d)))
+		if !has(r.Notes, "residue: "+global+" changed since it was recorded to fence the residue") {
+			t.Errorf("notes %v, warnings %v", r.Notes, r.Warnings)
+		}
+		if it, ok := w.item(lifecycle.ScopeGlobal); !ok || it.State != lifecycle.StateActive {
+			t.Errorf("global item %+v, %v; want the creator's", it, ok)
 		}
 	})
 	t.Run("the lease lost while deleting: stopped, left to its holder", func(t *testing.T) {
@@ -422,4 +526,14 @@ func TestResidueNotJudged(t *testing.T) {
 	if !has(r.Warnings, "residue not judged: read "+lifecycle.ItemKey(tool, west)+": ") || len(d.deletes()) != 0 {
 		t.Errorf("a read that fails: warnings %v, deleted %v", r.Warnings, d.deletes())
 	}
+}
+
+// hasAction reports whether list has an action of kind whose Detail has sub.
+func hasAction(list []lastmile.Action, kind lastmile.Kind, sub string) bool {
+	for _, a := range list {
+		if a.Kind == kind && strings.Contains(a.Detail, sub) {
+			return true
+		}
+	}
+	return false
 }

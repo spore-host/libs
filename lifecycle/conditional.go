@@ -571,13 +571,52 @@ func (c *Client) ClaimIfUnchanged(ctx context.Context, tool tags.Tool, scope str
 	})
 	switch {
 	case isCCF(err):
-		return nil, refuse("changed while claiming")
+		return nil, &NotClaimableError{Tool: tool, Scope: scope, Reason: "changed while claiming", Sent: true}
 	case isNotFound(err):
 		return nil, refuse("no lifecycle table")
 	case err != nil:
 		return nil, fmt.Errorf("lifecycle: claim %s: %w", key, err)
 	}
 	return &Lease{c: c, a: a, key: key, tool: tool, scope: scope, token: token}, nil
+}
+
+// RemoveIfUnchanged deletes tool's item in scope if it is still exactly e,
+// with no hold and no lease: for a caller that made the item only to fence
+// its own work and then could not take its lease (lastmile's residue
+// records the absent global item IDLE, SetIdleIfUnchanged, before it claims
+// it), so that the fence does not outlive the run and keep the scope's item
+// present. Any difference (a creator marked it since, a hold, a lease) leaves
+// the item, with ErrChanged. An item or table already gone is nil.
+func (c *Client) RemoveIfUnchanged(ctx context.Context, tool tags.Tool, scope string, e Expect) error {
+	if !e.Exists || e.LeaseToken != "" {
+		return errors.New("lifecycle: remove: only an item with no lease, as read, can be removed")
+	}
+	a, _, key, err := c.target(tool, scope)
+	if err != nil {
+		return err
+	}
+	nm := names(attrHolds)
+	vals := map[string]types.AttributeValue{}
+	cond := e.cond(nm, vals) + " AND attribute_not_exists(#holds)" // e: no lease
+	_, err = a.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+		TableName:                 aws.String(TableName),
+		Key:                       keyOf(key),
+		ConditionExpression:       aws.String(cond),
+		ExpressionAttributeNames:  nm,
+		ExpressionAttributeValues: vals,
+	})
+	switch {
+	case isCCF(err):
+		if _, exists, gerr := c.get(ctx, a, key); gerr == nil && !exists {
+			return nil
+		}
+		return fmt.Errorf("lifecycle: remove %s: %w", key, ErrChanged)
+	case isNotFound(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("lifecycle: remove %s: %w", key, err)
+	}
+	return nil
 }
 
 // LockIfUnchanged takes a lease on the item without changing its state, if

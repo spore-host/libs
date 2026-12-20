@@ -13,18 +13,25 @@
 //
 //   - DynamoDB: the write, on the real table and the real key, with a
 //     condition no item can meet. Authorized, it fails its condition
-//     (ConditionalCheckFailedException, or TransactionCanceledException for
-//     a transaction) and writes nothing. This is exact: the same action, the
-//     same table ARN, the same dynamodb:LeadingKeys.
+//     (ConditionalCheckFailedException; for a transaction, a
+//     TransactionCanceledException whose every reason is a failed condition
+//     or none, which the caller checks) and writes nothing. This is exact:
+//     the same action, the same table ARN, the same dynamodb:LeadingKeys.
 //   - EC2: the call with DryRun set (DryRunOperation when allowed).
-//   - Everything else (IAM, Lambda, EventBridge Scheduler, S3, DynamoDB
-//     DeleteTable, ...): the delete of a name that cannot exist
+//   - A service that authorizes a call before it looks the resource up (IAM:
+//     NoSuchEntity; Lambda, EventBridge Scheduler, DynamoDB DeleteTable:
+//     ResourceNotFoundException): the delete of a name that cannot exist
 //     (ProbeName: the resource's own prefix plus a fresh 128-bit random
-//     suffix). Authorized, it answers not-found.
+//     suffix). Authorized, it answers its not-found. Not S3: it can answer
+//     NoSuchBucket before it authorizes, so its not-found proves nothing.
 //
-// Classify reads the answer: allowed (nil), refused (an error wrapping
-// ErrDenied), or anything else, which means "cannot tell". A caller treats
-// cannot tell as refused: it does not claim.
+// Classify reads the answer: allowed (nil: the code the probe named, and only
+// that one), refused (an error wrapping ErrDenied), or anything else, which
+// means "cannot tell". A caller treats cannot tell as refused: it does not
+// claim. Each probe names its own code because a not-found is only an answer
+// from a service that authorizes a call before it looks the resource up: S3,
+// for one, can answer NoSuchBucket to a caller IAM would refuse, so no code
+// is allowed for every probe.
 //
 // # What a probe can get wrong
 //
@@ -82,48 +89,36 @@ var deniedCodes = map[string]bool{
 	"ForbiddenException":          true,
 }
 
-// allowedCodes are the answers a probe gets once IAM has let it through: the
-// condition it was built to fail, the dry run, or the absence of the name it
-// was built to miss.
-var allowedCodes = map[string]bool{
-	// DynamoDB: the impossible condition.
-	"ConditionalCheckFailedException": true,
-	"TransactionCanceledException":    true,
-	// EC2: DryRun.
-	"DryRunOperation": true,
-	// Not found, by service.
-	"NoSuchEntity":              true, // IAM
-	"ResourceNotFoundException": true, // DynamoDB, Lambda, Scheduler, Logs, ...
-	"NotFoundException":         true,
-	"NoSuchBucket":              true, // S3
-	"NoSuchKey":                 true,
-	"NotFound":                  true, // SNS
-	"AWS.SimpleQueueService.NonExistentQueue": true, // SQS
-	"QueueDoesNotExist":                       true,
-}
-
-// Classify reads the answer to a probe: nil when IAM allowed the call (the
-// impossible condition failed, the dry run answered, or the name was not
-// found), an error wrapping ErrDenied (and err) when IAM refused it, and any
-// other error, wrapping err, when it cannot tell (a throttle, a network
-// error, expired credentials, a validation error, a table that does not
-// exist for a write on a real key...).
+// Classify reads the answer to a probe: nil when IAM allowed the call, which
+// is when the error's code is one the probe named in allowed (the condition it
+// was built to fail, the dry run, or the not-found of the name it was built to
+// miss: each probe names exactly the one its service answers); an error
+// wrapping ErrDenied (and err) when IAM refused it; and any other error,
+// wrapping err, when it cannot tell (a throttle, a network error, expired
+// credentials, a validation error, a not-found the probe did not name...).
+//
+// A probe names its own code because the same code means different things to
+// different calls: a not-found from a service that looks the resource up
+// before it authorizes the call (S3's NoSuchBucket, for one) says nothing
+// about IAM, so no code is "allowed" for every probe.
 //
 // A nil err is ErrNoAnswer: a probe is built so that it cannot succeed, so
 // one that did proved nothing (and, for a probe by a name that cannot exist,
 // means the name existed after all).
-func Classify(err error) error {
+func Classify(err error, allowed ...string) error {
 	if err == nil {
 		return ErrNoAnswer
 	}
 	var ae smithy.APIError
 	if errors.As(err, &ae) {
 		code := ae.ErrorCode()
-		switch {
-		case deniedCodes[code]:
+		if deniedCodes[code] {
 			return fmt.Errorf("%w: %w", ErrDenied, err)
-		case allowedCodes[code]:
-			return nil
+		}
+		for _, a := range allowed {
+			if a != "" && code == a {
+				return nil
+			}
 		}
 	}
 	// Some services answer a refusal only in the message.

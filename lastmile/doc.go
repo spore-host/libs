@@ -51,21 +51,28 @@
 //     with lifecycle.Client.ClaimIfUnchanged on the item exactly as read (a
 //     creator, a backstop or another last mile that changed it since wins;
 //     no grace again for a TEARDOWN item, which was claimed after its grace,
-//     the grace for an IDLE one). Claim itself refuses a TEARDOWN item.
+//     the grace for an IDLE one). Claim itself refuses a TEARDOWN item. A
+//     tool with FullVisibility has Activity read first: live, unreadable or
+//     no Activity at all means no claim, and the item left as it is (its
+//     idleSince and incomplete mark kept); then again under the lease.
 //   - A tool with no backstop (FullVisibility) is observed as its backstop
 //     would: Observe active when an activity signal is live, an idle Observe
 //     (which starts the grace if nothing has) when none is, and, once the
 //     item has been idle for the grace, ClaimIfUnchanged with the grace on
 //     the item as Observe left it, and Activity read again under the lease
-//     (live, or unreadable: the lease is released).
+//     (live: the lease is released, activity found; unreadable: it is
+//     suspended, the grace kept).
 //   - The residue is removed under the global lease, once no item of the
 //     tool is left in any scope: the global item, absent as judged, is
 //     recorded IDLE (SetIdleIfUnchanged with an absent Expect, so a creator
 //     that marked the global scope since wins) and claimed at once; every
 //     region's item is read again under the lease (one back keeps the
 //     residue); and the global item is finished in every case, restoring the
-//     absence judged. The lease needs the control region's table: with none,
-//     the residue waits for a backstop or a creator to make it.
+//     absence judged. A claim not made removes the global item again
+//     (lifecycle.Client.RemoveIfUnchanged, unless a creator changed it
+//     since), so that it does not keep the next run from judging the
+//     residue. The lease needs the control region's table: with none, the
+//     residue waits for a backstop or a creator to make it.
 //   - An empty lifecycle table is closed with lifecycle.Client.CloseTableIfEmpty,
 //     which re-checks under its sentinel that no tool's item is left. The
 //     table is the suite's (footprint.ToolShared): no footprint plan deletes
@@ -81,12 +88,17 @@
 //
 // A lease the caller cannot carry to the end blocks every creator of the
 // scope (MarkActive waits on a live lease) until it goes stale, 20 min. So
-// reap mode claims nothing, and leaves the item exactly as it was, unless
-// each of these holds, checked in this order right before the claim, none of
-// them changing anything:
+// reap mode claims nothing unless each of these holds, checked in this order
+// before the claim, none of them changing anything. (What reap mode writes
+// before them is the idle teardown's idle Observe, which records the
+// observation as the tool's backstop would and starts the grace, and the
+// residue's fence, recorded once they pass and removed again if its claim is
+// not made.)
 //
-//   - Room in the budget: at least two reserves (a quarter of the budget, at
-//     most 5 s, each) for the deletes and the lease's end.
+//   - Room in the budget: at least three reserves (a quarter of the budget,
+//     at most 5 s, each) for the claim, the deletes and the lease's end.
+//     It is checked again after the probes, and a last time by the claim
+//     itself.
 //   - A footprint that loaded in full, for this tool and account, with no
 //     warnings: a plan from a partial one would finish the lease over what it
 //     missed. (The residue needs no footprint.)
@@ -103,12 +115,14 @@
 // teardown would make, sent in a form that cannot change anything once IAM
 // has let it through. A DynamoDB write goes to the real key with a condition
 // that can never hold, so DynamoDB evaluates IAM for exactly that call and
-// then refuses it (ConditionalCheckFailed: allowed); EC2 has DryRun; an IAM,
-// scheduler or Lambda delete goes to a random name that cannot exist
-// (permission.ProbeName), so not found means allowed. IAM's refusal means
+// then refuses it (ConditionalCheckFailed: allowed; for the idle record's
+// transaction, a cancellation whose every reason is a failed condition); EC2
+// has DryRun; an IAM, scheduler or Lambda delete goes to a random name that
+// cannot exist (permission.ProbeName), so its own not-found (each probe
+// names the one its service answers) means allowed. IAM's refusal means
 // denied, and anything else (a throttle, a network error, an answer it does
-// not know, a Deleter that is no Prober, no table to probe) means it cannot
-// tell, and it does not claim. They need no iam:Simulate* permission and see
+// not know, another service's not-found, a Deleter that is no Prober, no
+// table to probe) means it cannot tell, and it does not claim. They need no iam:Simulate* permission and see
 // the caller's real policies, including SCPs, permission boundaries and
 // session policies, which a simulation does not all see.
 //
@@ -122,15 +136,28 @@
 // try is a backoff away. Probes show up in CloudTrail as refused calls, and a
 // failed conditional write consumes write capacity like any other.
 //
-// Once claimed, a teardown never leaves a live lease behind it. The deletes
-// run in the budget less the reserve, and the lease ends on Run's own
-// context uncancelled, for at most the reserve, so a run its budget or its
-// caller cut off still gives it back: Finish when every step is deleted,
-// gone or kept; Release when nothing was deleted and a step was refused
+// The claim itself must not leave a lease behind either. It runs in the
+// budget less two reserves, a throttle tried again a pause apart, and an
+// answer still in flight then is waited for one reserve more. A claim that
+// did not answer with its lease in time may have applied all the same (an
+// error after the write went through, such as a dropped connection; a
+// refusal of its own write met by an SDK retry of one that applied; an
+// answer that came late; none at all): unless it was refused on the item as
+// read, the lease is looked for (lifecycle.Client.AdoptLease, only this
+// Client's own) and given back, Suspend for a resume or an idle teardown and
+// Finish for the residue's fence, on Run's own context uncancelled.
+//
+// Once claimed, a teardown never leaves a live lease behind it. The deletes,
+// and the reads made again under the lease, run in the budget less the
+// reserve, and the lease ends on Run's own context uncancelled, for at most
+// the reserve, so a run its budget or its caller cut off still gives it
+// back: Finish when every step is deleted, gone or kept; Release when nothing
+// was deleted and a step was refused, or Activity reads live under the lease
 // (something is in use, which restarts the grace); Suspend otherwise (IDLE,
 // incomplete, its grace kept, for the backstop or a later run to resume). A
 // lease lost along the way is left to its new holder. Only a lease end that
-// fails three times stays live, until it goes stale, with a warning.
+// fails three times, or a claim whose answer never came and that applied
+// after the run, stays live, until it goes stale, with a warning.
 //
 // Options.NoTeardown lists scopes whose teardown is the tool's own (lagotto
 // tears its account-wide resources down itself, with checks Run does not

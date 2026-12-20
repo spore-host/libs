@@ -2,6 +2,7 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -72,7 +73,7 @@ func (c *Client) ProbeTeardown(ctx context.Context, tool tags.Tool, scope string
 					ExpressionAttributeNames: probeNames(), ExpressionAttributeValues: probeVals(),
 				}},
 			}})
-			return err
+			return transactAnswer(err)
 		}},
 		{"the claim, its heartbeat, Release and Suspend (UpdateItem)", func() error {
 			_, err := a.UpdateItem(ctx, &dynamodb.UpdateItemInput{
@@ -96,6 +97,40 @@ func (c *Client) ProbeTeardown(ctx context.Context, tool tags.Tool, scope string
 		}
 	}
 	return nil
+}
+
+// ccfCode is the code DynamoDB answers a write whose condition failed.
+const ccfCode = "ConditionalCheckFailedException"
+
+// transactAnswer turns a probe transaction's cancellation into a single
+// write's answer: when every reason is a failed condition or none (the items
+// the transaction did not reach), with at least one failed, DynamoDB
+// authorized it and refused it on its conditions, the probe's answer;
+// anything else (a conflict, a throttle, a validation error) cannot be
+// told. A single write's failed condition is no transaction's answer, so it
+// cannot be told either; any other error is returned as it is.
+func transactAnswer(err error) error {
+	reasons, ok := cancellation(err)
+	if !ok {
+		if isCCF(err) {
+			return fmt.Errorf("a transaction answered a single write's failed condition (%v)", err)
+		}
+		return err
+	}
+	failed := false
+	for _, r := range reasons {
+		switch aws.ToString(r.Code) {
+		case "ConditionalCheckFailed":
+			failed = true
+		case "None", "":
+		default:
+			return fmt.Errorf("transaction cancelled for %s, not on its conditions: %w", aws.ToString(r.Code), err)
+		}
+	}
+	if !failed {
+		return fmt.Errorf("transaction cancelled with no failed condition: %w", err)
+	}
+	return &types.ConditionalCheckFailedException{Message: aws.String("every condition of the probe transaction failed")}
 }
 
 // ProbeClose checks, writing nothing, that this Client's credentials may
@@ -134,19 +169,24 @@ func (c *Client) ProbeClose(ctx context.Context, region string) error {
 		return fmt.Errorf("lifecycle: probe DeleteTable in %s: bad probe name %q", region, name)
 	}
 	_, err = a.DeleteTable(ctx, &dynamodb.DeleteTableInput{TableName: aws.String(name)})
-	if err := permission.Classify(err); err != nil {
+	if err := permission.Classify(err, "ResourceNotFoundException"); err != nil {
 		return fmt.Errorf("lifecycle: probe DeleteTable in %s: %w", region, err)
 	}
 	return nil
 }
 
+// ErrNoTable is what ProbeTeardown and ProbeClose wrap when the region has
+// no lifecycle table: no write there can be probed, since the first one
+// would make the table. It is "cannot tell", never permission.ErrDenied.
+var ErrNoTable = errors.New("no " + TableName + " table there")
+
 // probe classifies one conditional write's answer. A write on a real key
 // that found no table is not an answer: the table would have to be made.
 func (c *Client) probe(region, key, what string, err error) error {
 	if isNotFound(err) {
-		return fmt.Errorf("lifecycle: probe %s on %s in %s: cannot tell: no %s table there", what, key, region, TableName)
+		return fmt.Errorf("lifecycle: probe %s on %s in %s: cannot tell: %w", what, key, region, ErrNoTable)
 	}
-	if err := permission.Classify(err); err != nil {
+	if err := permission.Classify(err, ccfCode); err != nil {
 		return fmt.Errorf("lifecycle: probe %s on %s in %s: %w", what, key, region, err)
 	}
 	return nil

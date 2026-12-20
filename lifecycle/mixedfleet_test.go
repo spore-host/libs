@@ -420,8 +420,8 @@ func TestClaimRacesAnUnstampingCreator(t *testing.T) {
 				_, err = e.c.ClaimIfUnchanged(ctx, tool, region, 0, lifecycle.ExpectOf(judged, ok))
 			}
 			var nc *lifecycle.NotClaimableError
-			if !errors.As(err, &nc) || nc.Reason != "changed while claiming" {
-				t.Errorf("%s: %v, want refused in its write", c.claim, err)
+			if !errors.As(err, &nc) || nc.Reason != "changed while claiming" || !nc.Sent {
+				t.Errorf("%s: %v (sent %v), want refused in its write, marked sent", c.claim, err, nc != nil && nc.Sent)
 			}
 			if it, _ := e.read(region); it.Lease != nil {
 				t.Errorf("a lease was taken: %+v", it.Lease)

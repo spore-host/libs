@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/aws/smithy-go"
+
 	"github.com/spore-host/libs/footprint"
 	"github.com/spore-host/libs/lifecycle"
 	"github.com/spore-host/libs/permission"
@@ -16,26 +18,47 @@ import (
 
 // Lease-end and budget bounds.
 const (
-	// maxLeaseReserve caps the part of the budget kept back for the lease's
-	// end (Finish, Suspend, Release) and a table's close.
+	// maxLeaseReserve caps the reserve: the part of the budget kept back for
+	// each of the claim, the deletes and the lease's end (Finish, Suspend,
+	// Release) or a table's close.
 	maxLeaseReserve = 5 * time.Second
-	// leaseEndAttempts is how many times the lease's end is tried.
+	// claimReserves is how many reserves must be left to claim: one for the
+	// claim (and for giving back one whose answer is lost), one for the
+	// deletes, one for the lease's end.
+	claimReserves = 3
+	// leaseEndAttempts is how many times the lease's end, the claim, and the
+	// read that finds a lease whose claim's answer was lost are each tried.
 	leaseEndAttempts = 3
 	// leaseEndPause is the pause between those tries.
 	leaseEndPause = 200 * time.Millisecond
 )
 
-// reserve is the part of the budget kept back for the lease's end: a quarter,
-// at most maxLeaseReserve.
+// reserve is the part of the budget kept back for each of the claim, the
+// deletes and the lease's end: a quarter, at most maxLeaseReserve.
 func (r *runner) reserve() time.Duration { return min(r.o.Budget/4, maxLeaseReserve) }
 
 // roomToClaim says why too little of the budget is left to claim a lease,
-// delete and give it back (two reserves), or "" when there is room.
+// delete under it and give it back (claimReserves reserves), or "" when
+// there is room.
 func (r *runner) roomToClaim() string {
-	if left := time.Until(r.deadline); left < 2*r.reserve() {
-		return fmt.Sprintf("only %s of the budget left, under the %s a claim needs", left.Round(time.Millisecond), 2*r.reserve())
+	if left := time.Until(r.deadline); left < claimReserves*r.reserve() {
+		return fmt.Sprintf("only %s of the budget left, under the %s a claim needs", left.Round(time.Millisecond), claimReserves*r.reserve())
 	}
 	return ""
+}
+
+// underLease is the context of the work under a lease (the deletes, the
+// reads made again under it): ctx, ending a reserve before the budget does,
+// so that the lease's end always has its reserve.
+func (r *runner) underLease(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(ctx, r.deadline.Add(-r.reserve()))
+}
+
+// leaseEndContext is the context of a lease's end: Run's own, uncancelled,
+// for at most the reserve, so that a run its budget or its caller cut off
+// still ends the lease.
+func (r *runner) leaseEndContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.parent), r.reserve())
 }
 
 // finishable is the finish check: it says why the caller cannot carry a
@@ -50,7 +73,9 @@ func (r *runner) roomToClaim() string {
 //     and the Deleter (a footprint.Prober) says the caller may delete each
 //     one that would delete (footprint.Finishable);
 //   - the caller may make every lifecycle write the teardown makes on
-//     claimScope's item (lifecycle.Client.ProbeTeardown).
+//     claimScope's item (lifecycle.Client.ProbeTeardown);
+//   - and, once more, after the probes, room in the budget (the claim
+//     checks it a last time).
 func (r *runner) finishable(ctx context.Context, claimScope string, p *footprint.Plan, report *footprint.Result, needFootprint bool) string {
 	if why := r.roomToClaim(); why != "" {
 		return why
@@ -72,7 +97,7 @@ func (r *runner) finishable(ctx context.Context, claimScope string, p *footprint
 		}
 		return "cannot tell whether it may write the lease: " + err.Error()
 	}
-	return ""
+	return r.roomToClaim()
 }
 
 // notTaken records a would-action reap mode judged due but did not take,
@@ -99,10 +124,17 @@ func joinDetail(a, b string) string {
 // passes: it takes the stale lease over as judged (ClaimIfUnchanged with
 // the item as read; the grace again only for an IDLE item, since a TEARDOWN
 // one was claimed after its grace) and runs the plan. A caller with
-// FullVisibility reads the activity signals again under the lease first.
+// FullVisibility reads the activity signals before the claim (in use, or
+// cannot tell: not claimed, nothing written) and again under the lease.
 func (r *runner) resumeReap(ctx context.Context, sc string, it lifecycle.Item, a Action) {
 	o := &r.o
 	p, report := r.planned(ctx, sc, r.scopeResources(ctx, sc))
+	if o.FullVisibility {
+		if why := r.activityBlocks(ctx, sc); why != "" {
+			r.notTaken(a, sc, p, report, why)
+			return
+		}
+	}
 	if why := r.finishable(ctx, sc, p, report, true); why != "" {
 		r.notTaken(a, sc, p, report, why)
 		return
@@ -111,10 +143,8 @@ func (r *runner) resumeReap(ctx context.Context, sc string, it lifecycle.Item, a
 	if it.State == lifecycle.StateIdle {
 		grace = o.Grace
 	}
-	lease, err := call1(ctx, func() (*lifecycle.Lease, error) {
-		return o.Lifecycle.ClaimIfUnchanged(ctx, o.Tool, sc, grace, lifecycle.ExpectOf(it, true))
-	})
-	if !r.claimed(sc, lease, err) {
+	lease, _ := r.claim(ctx, sc, grace, lifecycle.ExpectOf(it, true), bySuspend)
+	if lease == nil {
 		return
 	}
 	r.did(a)
@@ -122,6 +152,25 @@ func (r *runner) resumeReap(ctx context.Context, sc string, it lifecycle.Item, a
 		return
 	}
 	r.reapPlan(ctx, sc, p, lease)
+}
+
+// activityBlocks reads the activity signals of a tool with FullVisibility
+// before a resume claims, and says why not to claim (in use, or cannot
+// tell), or "" when they read idle. It writes nothing: a resume that finds
+// activity leaves the item as it is for the backstop, or a later run.
+func (r *runner) activityBlocks(ctx context.Context, sc string) string {
+	o := &r.o
+	if o.Activity == nil {
+		return "FullVisibility is set but Activity is nil"
+	}
+	active, err := call1(ctx, func() (bool, error) { return o.Activity(ctx, sc) })
+	switch {
+	case err != nil:
+		return "cannot tell whether it is in use: activity read failed: " + err.Error()
+	case active:
+		return "in use: its activity signals read live"
+	}
+	return ""
 }
 
 // idleReap is reap mode's idle check of a tool with no backstop, once its
@@ -170,10 +219,8 @@ func (r *runner) idleReap(ctx context.Context, sc string) {
 		r.notTaken(a, sc, p, report, why)
 		return
 	}
-	lease, err := call1(ctx, func() (*lifecycle.Lease, error) {
-		return o.Lifecycle.ClaimIfUnchanged(ctx, o.Tool, sc, o.Grace, lifecycle.ExpectOf(it, true))
-	})
-	if !r.claimed(sc, lease, err) {
+	lease, _ := r.claim(ctx, sc, o.Grace, lifecycle.ExpectOf(it, true), bySuspend)
+	if lease == nil {
 		return
 	}
 	r.did(a)
@@ -193,44 +240,187 @@ func (r *runner) observeActive(ctx context.Context, sc string) {
 	}
 }
 
-// claimed reports whether a claim succeeded, with a note or a warning if
-// not. A refusal (a creator, a backstop or another last mile got there
-// first) is a note.
-func (r *runner) claimed(sc string, lease *lifecycle.Lease, err error) bool {
-	key := lifecycle.ItemKey(r.o.Tool, sc)
-	switch {
-	case errors.Is(err, lifecycle.ErrNotClaimable):
-		r.note("%s: not claimed: %v", key, err)
-		return false
-	case err != nil:
-		r.warn("%s: claim: %v", key, err)
-		return false
-	case lease == nil:
-		r.warn("%s: claim: no lease", key)
-		return false
-	}
-	return true
+// giveBack is how a lease the run cannot go on with is ended: Suspend for a
+// resume or an idle teardown (IDLE, incomplete, the grace kept), Finish for
+// the residue's fence (the global item it made, so that the absence it
+// judged is restored).
+type giveBack struct {
+	what string
+	end  func(*lifecycle.Lease, context.Context) error
 }
 
-// stillIdle reads the activity signals again under the lease, and gives the
-// lease back (Release: activity was found) if any is live or cannot be read.
+var (
+	bySuspend = giveBack{"suspended", (*lifecycle.Lease).Suspend}
+	byFinish  = giveBack{"finished", (*lifecycle.Lease).Finish}
+)
+
+// claimAnswer is one ClaimIfUnchanged's answer.
+type claimAnswer struct {
+	lease *lifecycle.Lease
+	err   error
+}
+
+// claim takes sc's lease (ClaimIfUnchanged with grace on the item as e), once
+// there is still room for it, and returns it, or nil with a note or a
+// warning. A throttle (answered without applying) is tried again, a
+// leaseEndPause apart, while the claim's share of the budget lasts.
+//
+// The claim runs on a context that ends two reserves before the budget does;
+// an answer that has not come by then is waited for one reserve more. A claim
+// that did not answer with its lease in time may have applied all the same:
+// an error after the write went through (a dropped connection), a refusal of
+// its own write that an SDK retry of an applied one met (Sent), an answer
+// after its share of the budget, or none. Unless it was refused on the item
+// as read (nothing sent), its lease is given back: the one it answered with,
+// or this Client's own found on the item (lifecycle.AdoptLease), ended with
+// back on Run's own context, uncancelled. settled is false only when that
+// could not be told or done: a lease may then be left until it goes stale,
+// which is warned of.
+func (r *runner) claim(ctx context.Context, sc string, grace time.Duration, e lifecycle.Expect, back giveBack) (lease *lifecycle.Lease, settled bool) {
+	o := &r.o
+	key := lifecycle.ItemKey(o.Tool, sc)
+	if why := r.roomToClaim(); why != "" {
+		r.note("%s: not claimed: %s", key, why)
+		return nil, true
+	}
+	cctx, cancel := context.WithDeadline(ctx, r.deadline.Add(-2*r.reserve()))
+	defer cancel()
+	var got claimAnswer
+	answered := false
+	for attempt := 1; attempt <= leaseEndAttempts; attempt++ {
+		got, answered = r.claimOnce(cctx, sc, grace, e)
+		if !answered || !throttle(got.err) || attempt == leaseEndAttempts || !pause(cctx, leaseEndPause) {
+			break
+		}
+	}
+	late := cctx.Err() != nil
+	var nc *lifecycle.NotClaimableError
+	switch {
+	case answered && got.err == nil && got.lease != nil && !late:
+		return got.lease, true
+	case answered && got.err == nil && got.lease != nil:
+		r.warn("%s: the claim answered after its share of the budget; its lease is given back", key)
+		return nil, r.endLease(sc, func(c context.Context) error { return back.end(got.lease, c) }, back.what+": the claim answered too late to go on")
+	case answered && got.err == nil:
+		r.warn("%s: claim: no lease", key)
+	case answered && errors.As(got.err, &nc) && !nc.Sent:
+		// Refused on the item as read: nothing was sent.
+		r.note("%s: not claimed: %v", key, got.err)
+		return nil, true
+	case answered && errors.Is(got.err, lifecycle.ErrNotClaimable):
+		r.note("%s: not claimed: %v", key, got.err)
+	case answered:
+		r.warn("%s: claim: %v", key, got.err)
+	default:
+		r.warn("%s: claim: no answer within its share of the budget", key)
+	}
+	return nil, r.giveBackOwn(sc, back, !answered)
+}
+
+// claimOnce sends one claim on cctx and waits for its answer, and once cctx
+// is done, for at most one reserve more: answered is false when none came.
+func (r *runner) claimOnce(cctx context.Context, sc string, grace time.Duration, e lifecycle.Expect) (claimAnswer, bool) {
+	o := &r.o
+	ch := make(chan claimAnswer, 1)
+	go func() {
+		var a claimAnswer
+		defer func() {
+			if p := recover(); p != nil {
+				a = claimAnswer{err: fmt.Errorf("panic: %v", p)}
+			}
+			ch <- a
+		}()
+		a.lease, a.err = o.Lifecycle.ClaimIfUnchanged(cctx, o.Tool, sc, grace, e)
+	}()
+	select {
+	case a := <-ch:
+		return a, true
+	case <-cctx.Done():
+	}
+	t := time.NewTimer(r.reserve())
+	defer t.Stop()
+	select {
+	case a := <-ch:
+		return a, true
+	case <-t.C:
+		return claimAnswer{}, false
+	}
+}
+
+// giveBackOwn looks for this Client's own live lease on sc, which a claim
+// that did not answer with it may have taken all the same, and ends it with
+// back, the read and the end on one leaseEndContext. It reports whether no
+// lease of the claim's is left: none was found (and the claim answered, so
+// it cannot apply later), or it was ended.
+func (r *runner) giveBackOwn(sc string, back giveBack, pending bool) bool {
+	key := lifecycle.ItemKey(r.o.Tool, sc)
+	ectx, cancel := r.leaseEndContext()
+	defer cancel()
+	l, err := tryLease(ectx, func(c context.Context) (*lifecycle.Lease, error) {
+		return r.o.Lifecycle.AdoptLease(c, r.o.Tool, sc)
+	})
+	switch {
+	case errors.Is(err, lifecycle.ErrLeaseLost) && pending:
+		r.warn("%s: the claim has not applied yet; if it does once the run is over, its lease stays held until it goes stale (%s)", key, lifecycle.DefaultStaleAfter)
+		return false
+	case errors.Is(err, lifecycle.ErrLeaseLost):
+		return true
+	case err != nil:
+		r.warn("%s: cannot tell whether the claim applied (%v): if it did, its lease stays held until it goes stale (%s)", key, err, lifecycle.DefaultStaleAfter)
+		return false
+	}
+	r.note("%s: the claim applied though its answer was lost; its lease is given back", key)
+	return r.endLeaseOn(ectx, sc, func(c context.Context) error { return back.end(l, c) }, back.what+": the claim's answer was lost")
+}
+
+// throttle reports whether err is a throttle, which DynamoDB answers without
+// applying the request.
+func throttle(err error) bool {
+	var ae smithy.APIError
+	if !errors.As(err, &ae) {
+		return false
+	}
+	switch ae.ErrorCode() {
+	case "ThrottlingException", "ProvisionedThroughputExceededException", "RequestLimitExceeded", "Throttling":
+		return true
+	}
+	return false
+}
+
+// pause waits d, and reports false if ctx ended first.
+func pause(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// stillIdle reads the activity signals again under the lease (on underLease,
+// so the lease's end keeps its reserve), and gives the lease back if any is
+// live (Release: activity was found, which restarts the grace) or cannot be
+// read (Suspend: cannot tell is not activity; the grace is kept).
 func (r *runner) stillIdle(ctx context.Context, sc string, lease *lifecycle.Lease) bool {
 	o := &r.o
 	key := lifecycle.ItemKey(o.Tool, sc)
-	if o.Activity == nil {
-		r.endLease(sc, lease.Release, "released: FullVisibility is set but Activity is nil")
-		return false
-	}
-	active, err := call1(ctx, func() (bool, error) { return o.Activity(ctx, sc) })
+	// Activity is not nil: both callers checked it before the claim (and a
+	// nil one would be a panic, which call1 makes an error: cannot tell).
+	lctx, cancel := r.underLease(ctx)
+	defer cancel()
+	active, err := call1(lctx, func() (bool, error) { return o.Activity(lctx, sc) })
 	switch {
 	case err != nil:
-		r.warn("%s: activity read under the lease failed, counted as active: %v", key, err)
+		r.warn("%s: activity read under the lease failed: cannot tell: %v", key, err)
+		r.endLease(sc, lease.Suspend, "suspended: the activity could not be read under the lease")
 	case active:
 		r.note("%s: active again under the lease", key)
+		r.endLease(sc, lease.Release, "released: activity under the lease")
 	default:
 		return true
 	}
-	r.endLease(sc, lease.Release, "released: activity under the lease")
 	return false
 }
 
@@ -246,7 +436,7 @@ func (r *runner) reapPlan(ctx context.Context, sc string, p *footprint.Plan, lea
 	var err error
 	if p != nil && len(p.Steps) > 0 {
 		d, _ := r.deleter()
-		wctx, cancel := context.WithDeadline(ctx, r.deadline.Add(-r.reserve()))
+		wctx, cancel := r.underLease(ctx)
 		res, err = call1(wctx, func() (*footprint.Result, error) { return footprint.Execute(wctx, p, footprint.ModeReap, d, lease) })
 		cancel()
 		if res != nil {
@@ -312,40 +502,53 @@ func count(res *footprint.Result, o footprint.Outcome) int {
 	return res.Count(o)
 }
 
-// endLease ends the lease with end (Finish, Suspend or Release), on Run's
-// own context uncancelled, for at most the reserve: a run its budget or its
-// caller cut off still gives the lease back. It is tried leaseEndAttempts
-// times. A lease lost meanwhile is its new holder's. One it cannot end stays
-// live until it goes stale, which it warns about. After a Finish the scope's
-// table is checked again: it may now be empty.
-func (r *runner) endLease(sc string, end func(context.Context) error, what string) {
-	key := lifecycle.ItemKey(r.o.Tool, sc)
-	ectx, cancel := context.WithTimeout(context.WithoutCancel(r.parent), r.reserve())
+// endLease ends the lease with end (Finish, Suspend or Release), on a
+// leaseEndContext: a run its budget or its caller cut off still gives the
+// lease back. See endLeaseOn.
+func (r *runner) endLease(sc string, end func(context.Context) error, what string) bool {
+	ectx, cancel := r.leaseEndContext()
 	defer cancel()
-	var err error
-	for attempt := 1; attempt <= leaseEndAttempts; attempt++ {
-		_, err = call1(ectx, func() (struct{}, error) { return struct{}{}, end(ectx) })
-		if err == nil || errors.Is(err, lifecycle.ErrLeaseLost) || ectx.Err() != nil {
-			break
-		}
-		t := time.NewTimer(leaseEndPause)
-		select {
-		case <-ectx.Done():
-		case <-t.C:
-		}
-		t.Stop()
-	}
+	return r.endLeaseOn(ectx, sc, end, what)
+}
+
+// endLeaseOn ends the lease with end on ectx, tried leaseEndAttempts times.
+// A lease lost meanwhile is its new holder's. One it cannot end stays live
+// until it goes stale, which it warns about. After a Finish the scope's
+// table is checked again: it may now be empty. It reports whether no lease
+// of the run's is left: ended, or lost.
+func (r *runner) endLeaseOn(ectx context.Context, sc string, end func(context.Context) error, what string) bool {
+	key := lifecycle.ItemKey(r.o.Tool, sc)
+	_, err := tryLease(ectx, func(c context.Context) (struct{}, error) { return struct{}{}, end(c) })
 	switch {
 	case err == nil:
 		r.note("%s: lease %s", key, what)
 		if region, rerr := r.o.Lifecycle.RegionFor(sc); rerr == nil {
 			delete(r.tablesChecked, region)
 		}
+		return true
 	case errors.Is(err, lifecycle.ErrLeaseLost):
 		r.note("%s: the lease was taken over before it could be %s", key, firstWord(what))
+		return true
 	default:
 		r.warn("%s: the lease could not be %s (%v): it stays held until it goes stale (%s)", key, firstWord(what), err, lifecycle.DefaultStaleAfter)
+		return false
 	}
+}
+
+// tryLease calls f on ectx up to leaseEndAttempts times, a leaseEndPause
+// apart, until it succeeds, finds the lease lost or the item changed
+// (ErrLeaseLost, ErrChanged: trying again changes nothing), or ectx ends.
+func tryLease[T any](ectx context.Context, f func(context.Context) (T, error)) (T, error) {
+	var v T
+	var err error
+	for attempt := 1; attempt <= leaseEndAttempts; attempt++ {
+		v, err = call1(ectx, func() (T, error) { return f(ectx) })
+		if err == nil || errors.Is(err, lifecycle.ErrLeaseLost) || errors.Is(err, lifecycle.ErrChanged) ||
+			attempt == leaseEndAttempts || !pause(ectx, leaseEndPause) {
+			break
+		}
+	}
+	return v, err
 }
 
 func firstWord(s string) string {
@@ -363,11 +566,13 @@ func firstWord(s string) string {
 // waits for it: the global item, absent as judged, is recorded IDLE
 // (SetIdleIfUnchanged with the absent item, so a creator that made it since
 // wins) and claimed at once (ClaimIfUnchanged, no grace: the residue's
-// judgment is that no item is left anywhere). Under the lease every scope's
-// item is read again; any one back means the residue is needed again. In
-// every case the global item it made is finished, restoring the absence it
-// judged, and a residue delete that did not complete is tried again by the
-// next run.
+// judgment is that no item is left anywhere). A claim not made removes that
+// fence again (RemoveIfUnchanged: unless a creator changed it since), so that
+// it does not keep the residue from being judged by the next run. Under the
+// lease every scope's item is read again; any one back means the residue is
+// needed again. In every case the global item it made is finished,
+// restoring the absence it judged, and a residue delete that did not
+// complete is tried again by the next run.
 func (r *runner) residueReap(ctx context.Context, all []string) {
 	o := &r.o
 	sc := lifecycle.ScopeGlobal
@@ -384,7 +589,7 @@ func (r *runner) residueReap(ctx context.Context, all []string) {
 		return
 	}
 	key := lifecycle.ItemKey(o.Tool, sc)
-	it, err := call1(ctx, func() (lifecycle.Item, error) {
+	fence, err := call1(ctx, func() (lifecycle.Item, error) {
 		return o.Lifecycle.SetIdleIfUnchanged(ctx, o.Tool, sc, lifecycle.Expect{})
 	})
 	if errors.Is(err, lifecycle.ErrChanged) || errors.Is(err, lifecycle.ErrInUse) {
@@ -395,28 +600,25 @@ func (r *runner) residueReap(ctx context.Context, all []string) {
 		r.warn("residue: record %s idle to take its lease: %v", key, err)
 		return
 	}
-	var lease *lifecycle.Lease
-	for attempt := 1; attempt <= leaseEndAttempts; attempt++ {
-		lease, err = call1(ctx, func() (*lifecycle.Lease, error) {
-			return o.Lifecycle.ClaimIfUnchanged(ctx, o.Tool, sc, 0, lifecycle.ExpectOf(it, true))
-		})
-		if err == nil || errors.Is(err, lifecycle.ErrNotClaimable) || ctx.Err() != nil {
-			break
-		}
-	}
-	if !r.claimed(sc, lease, err) {
-		if !errors.Is(err, lifecycle.ErrNotClaimable) {
-			r.warn("residue: %s is left IDLE with no lease, as recorded to fence the residue", key)
+	lease, settled := r.claim(ctx, sc, 0, lifecycle.ExpectOf(fence, true), byFinish)
+	if lease == nil {
+		if settled {
+			r.removeFence(sc, fence)
+		} else {
+			r.warn("residue: %s, recorded IDLE to fence the residue, may be left: the next run judges the residue only once it is gone", key)
 		}
 		return
 	}
-	if !r.noResidueItems(ctx, regionsOf(all), "residue needed again") {
+	lctx, cancel := r.underLease(ctx)
+	again := r.noResidueItems(lctx, regionsOf(all), "residue needed again")
+	cancel()
+	if !again {
 		r.endLease(sc, lease.Finish, "finished: the residue is needed again; the global item made to fence it is removed")
 		return
 	}
 	var res *footprint.Result
 	d, _ := r.deleter()
-	wctx, cancel := context.WithDeadline(ctx, r.deadline.Add(-r.reserve()))
+	wctx, cancel := r.underLease(ctx)
 	res, err = call1(wctx, func() (*footprint.Result, error) { return footprint.Execute(wctx, p, footprint.ModeReap, d, lease) })
 	cancel()
 	if res != nil {
@@ -429,6 +631,29 @@ func (r *runner) residueReap(ctx context.Context, all []string) {
 		r.endLease(sc, lease.Finish, "finished: the residue is removed")
 	default:
 		r.endLease(sc, lease.Finish, "finished: the residue is not all removed; the next run tries again")
+	}
+}
+
+// removeFence removes the global item the residue recorded IDLE to fence
+// itself, once its claim was not made (and no lease of it is left), on a
+// leaseEndContext: unless a creator changed it since, which makes it theirs.
+// One it cannot remove keeps the next run from judging the residue until it
+// is gone, which it warns about.
+func (r *runner) removeFence(sc string, fence lifecycle.Item) {
+	o := &r.o
+	key := lifecycle.ItemKey(o.Tool, sc)
+	ectx, cancel := r.leaseEndContext()
+	defer cancel()
+	_, err := tryLease(ectx, func(c context.Context) (struct{}, error) {
+		return struct{}{}, o.Lifecycle.RemoveIfUnchanged(c, o.Tool, sc, lifecycle.ExpectOf(fence, true))
+	})
+	switch {
+	case err == nil:
+		r.note("residue: %s, recorded IDLE to fence the residue, is removed: its claim was not made, or was given back", key)
+	case errors.Is(err, lifecycle.ErrChanged):
+		r.note("residue: %s changed since it was recorded to fence the residue; left to whoever changed it", key)
+	default:
+		r.warn("residue: %s, recorded IDLE to fence the residue, could not be removed (%v): the next run judges the residue only once it is gone", key, err)
 	}
 }
 

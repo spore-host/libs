@@ -339,7 +339,7 @@ func (c *Client) Claim(ctx context.Context, tool tags.Tool, scope string, grace 
 	})
 	switch {
 	case isCCF(err):
-		return nil, refuse("changed while claiming")
+		return nil, &NotClaimableError{Tool: tool, Scope: scope, Reason: "changed while claiming", Sent: true}
 	case isNotFound(err):
 		return nil, refuse("no lifecycle table")
 	case err != nil:
