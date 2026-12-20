@@ -54,6 +54,12 @@
 // creator or backstop may take it over, and its holder's next Step fails with
 // ErrLeaseLost.
 //
+// A caller that may lack the rights to carry a teardown to its end (a CLI's
+// last mile, on the user's credentials) checks them first, writing nothing:
+// ProbeTeardown before it claims, ProbeClose before CloseTableIfEmpty. A
+// lease it cannot end keeps every creator of the scope waiting until it goes
+// stale.
+//
 // # What it guarantees, and what it assumes
 //
 //   - No MarkActive succeeds while a live lease exists, so no creator proceeds

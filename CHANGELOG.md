@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`lastmile`: reap mode** (libs#79). `SPORE_LASTMILE=reap` (or `Options.Mode: ModeReap`) now does what report mode reports, instead of reporting with a warning: it resumes a teardown whose holder died (`ClaimIfUnchanged` on the item as read, so whatever changed it since wins), runs the idle check of a tool with no backstop (`FullVisibility`) as its backstop would (Observe, then `ClaimIfUnchanged` with the grace and Activity read again under the lease), removes the residue under the global lease once no item of the tool is left (the global item recorded IDLE as judged, every region read again under the lease, and finished in every case), and closes an empty lifecycle table with `CloseTableIfEmpty`. Every delete goes through `footprint.Execute` in reap mode, so it passes `footprint.Deletable` and the Deleter's live re-check right before it; a name-only legacy match is still reported, never deleted. The 30 s budget and the 6 h rate limit are unchanged. `Result.Did` lists what it did; a `WouldDo` it did not take says why (`not taken: …`). See the package doc, "Reap mode".
+- **`lastmile`: claim only what it can finish** (libs#79). A lease a CLI cannot end blocks every creator of the scope for up to 20 min, so reap mode claims nothing unless, checked right before the claim and changing nothing: two reserves of the budget are left (a quarter of it, at most 5 s, each, for the deletes and the lease's end); the footprint loaded in full; every step of the plan would delete, is gone or is kept, and the Deleter, a `footprint.Prober`, may delete each one; and the caller may make every lifecycle write of the teardown (`lifecycle.Client.ProbeTeardown`; `ProbeClose` before a table's close). "Cannot tell" means "do not claim". Once claimed, the lease always ends inside the budget, on a context the cut-off does not cancel: Finish when complete, Release when nothing was deleted and something is in use, Suspend (grace kept) otherwise.
+- **`lastmile.Due(Options)`**: whether `Run` has anything to check now, from the state file alone (no AWS call), with why not, so a tool can skip building its clients and no longer parses the state file itself (libs#79).
+- **`lastmile.ModeFromEnvDefault(def)`**: `ModeFromEnv` for a tool whose default is reap; `SPORE_LASTMILE=off` or `report` still turn it down, and an unknown value is still report (a typo never reaps).
+- **`lastmile.Options.NoTeardown`**: scopes the tool tears down itself (lagotto's regions, its pollers', and its global scope, its account-wide teardown's). `Run` reports a stale lease there and leaves it, and makes no idle check there, in either mode.
+- **`lastmile.Options.RetryAfter`** (default `DefaultRetryAfter`, 1 h): see Changed.
+- **`permission`**: mutation-free permission probes. `Classify` sorts a probe's error into allowed (a condition that failed, a dry run, not found), denied (wraps `ErrDenied`) or cannot tell; `ProbeName` makes a random name no resource has, for probing a delete on a name that cannot exist.
+- **`lifecycle.Client.ProbeTeardown` and `ProbeClose`**: check, writing nothing, that the caller may make every write a teardown of an item (the idle record, the claim, Step, Release, Suspend, Finish), or a table's close (the sentinel, its removal, `DeleteTable`), makes. Each sends the real write on the real key with a condition no item meets (`DeleteTable` goes to a probe name), so IAM judges exactly that call and DynamoDB then writes nothing. No table to probe is "cannot tell".
+- **`footprint.Prober`, `CanDelete`, `ByType.CanDelete`, `Finishable`, `ErrNoProbe`, `ErrNotFinishable`**: a Deleter says, changing nothing, whether the caller may delete a resource, and `Finishable` says whether a reap of a plan would end with every step done.
+
+### Changed
+
+- **`lastmile`: a run its budget cut off backs off** (libs#79). Its scopes stayed due, so the very next command ran the check again: an account whose check never fit the budget held every command for the whole budget. Now `Run` (and `Due`) skip, with "backing off: the run at … stopped at …; next try at …", while a scope of the tool and account is incomplete from an attempt less than `RetryAfter` (1 h) old. An attempt in the future (a clock set back) does not count. The state file format is unchanged.
+
 ## [0.60.0] - 2026-12-17
 
 ### Fixed

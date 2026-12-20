@@ -18,6 +18,8 @@ const (
 	DefaultBudget      = 30 * time.Second
 	DefaultMinInterval = 6 * time.Hour
 	DefaultGrace       = 24 * time.Hour
+	// DefaultRetryAfter is how long a run the budget cut off backs off.
+	DefaultRetryAfter = time.Hour
 )
 
 // EnvVar is the environment variable that switches the last mile: off,
@@ -33,8 +35,8 @@ const (
 	ModeOff Mode = "off"
 	// ModeReport: Run reports what it would do and changes nothing.
 	ModeReport Mode = "report"
-	// ModeReap: reserved for libs#79. In this release it runs as ModeReport,
-	// with a warning.
+	// ModeReap: Run does it (libs#79), but only what the caller's own
+	// credentials can carry to the end (see the package doc, "Reap mode").
 	ModeReap Mode = "reap"
 )
 
@@ -53,8 +55,23 @@ func ParseMode(s string) (Mode, error) {
 
 // ModeFromEnv returns the mode EnvVar selects. An unset or unknown value is
 // ModeReport, which changes nothing.
-func ModeFromEnv() Mode {
-	m, _ := ParseMode(os.Getenv(EnvVar))
+func ModeFromEnv() Mode { return ModeFromEnvDefault(ModeReport) }
+
+// ModeFromEnvDefault is ModeFromEnv for a tool whose default is def: an unset
+// or empty EnvVar is def (ModeReport if def is not a Mode), so a tool that
+// has switched its last mile to reap passes ModeReap, and SPORE_LASTMILE=off
+// or report still turns it down. An unknown value is ModeReport, whatever
+// def is: a typo never reaps.
+func ModeFromEnvDefault(def Mode) Mode {
+	v, ok := os.LookupEnv(EnvVar)
+	if !ok || strings.TrimSpace(v) == "" {
+		switch def {
+		case ModeOff, ModeReport, ModeReap:
+			return def
+		}
+		return ModeReport
+	}
+	m, _ := ParseMode(v)
 	return m
 }
 
@@ -77,7 +94,10 @@ type Options struct {
 	// `<tool> footprint -o json`). Run calls it at most once, and only if a
 	// scope needs a plan. Its Report must be for Tool and Account.
 	Footprint func(ctx context.Context) (*footprint.Report, error)
-	// Deleter re-reads resources while planning. Run calls only Describe.
+	// Deleter re-reads resources while planning (Describe), and in reap mode
+	// deletes them. Reap mode deletes only with a Deleter that is a
+	// footprint.Prober, which says before anything is claimed whether the
+	// caller may delete each resource; with any other, nothing is claimed.
 	// Without one, plans are made from the Footprint as it stands, and each
 	// would-action says it was not re-checked.
 	Deleter footprint.Deleter
@@ -87,6 +107,13 @@ type Options struct {
 	// shared invoke role, ...). They are judged removable only once no
 	// lifecycle item of Tool remains in any scope.
 	Residue []footprint.Resource
+	// NoTeardown are scopes Run never tears down, in either mode: the tool
+	// tears them down itself, outside Run (lagotto's pollers their regions,
+	// and its account-wide teardown the global scope). Run still reads their
+	// items (the residue check needs them) and checks their tables, but it
+	// never resumes, claims or plans a teardown of them, and does not judge
+	// them idle.
+	NoTeardown []string
 
 	// FullVisibility says that Activity reads every one of the tool's
 	// activity signals, so Run may judge the tool idle itself. Set it only
@@ -113,6 +140,9 @@ type Options struct {
 	Budget time.Duration
 	// MinInterval is how often each scope is checked at most. Default 6 h.
 	MinInterval time.Duration
+	// RetryAfter is how long Run backs off after a run its budget cut off:
+	// no scope of Tool in Account is checked again until then. Default 1 h.
+	RetryAfter time.Duration
 
 	// Logf receives one line per would-action, note and warning. Default:
 	// discard.
@@ -136,7 +166,7 @@ const (
 	KindCloseTable Kind = "close-table"
 )
 
-// Action is one thing Run would do (or, in reap mode, did).
+// Action is one thing Run would do (Result.WouldDo) or did (Result.Did).
 type Action struct {
 	Kind Kind `json:"kind"`
 	// Scope is the lifecycle scope it belongs to (a region or "global").
@@ -181,9 +211,14 @@ type Result struct {
 	// misconfigured. SkippedReason says which.
 	Ran           bool   `json:"ran"`
 	SkippedReason string `json:"skipped_reason,omitempty"`
-	// WouldDo is every action Run would take in reap mode.
+	// WouldDo is, in report mode, every action Run would take in reap mode.
+	// In reap mode it is what Run judged due but did not do: the finish
+	// check refused it, or too little of the budget was left, and Detail
+	// says why ("not taken: ...").
 	WouldDo []Action `json:"would_do"`
-	// Did is every action Run took. Always empty in report mode.
+	// Did is every action Run took: a lease claimed (resume-teardown,
+	// idle-teardown), a resource deleted, a table closed. Always empty in
+	// report mode.
 	Did []Action `json:"did"`
 	// Notes are what Run checked and left alone, and why.
 	Notes []string `json:"notes"`
@@ -215,10 +250,10 @@ func (r Result) Summary() string {
 // errBudget is the cause of the budget context.
 var errBudget = errors.New("lastmile: time budget spent")
 
-// Run checks the tool's leftovers in Account (see the package doc) and
-// reports what it would do. It never returns an error and never panics:
-// every problem is a line in Result.Warnings. It returns within about
-// Options.Budget.
+// Run checks the tool's leftovers in Account (see the package doc), and
+// reports what it would do (report mode) or does it (reap mode). It never
+// returns an error and never panics: every problem is a line in
+// Result.Warnings. It returns within about Options.Budget.
 func Run(ctx context.Context, o Options) (res Result) {
 	start := time.Now()
 	r := &runner{o: o, res: &res}
@@ -238,8 +273,18 @@ type runner struct {
 	o   Options
 	res *Result
 
+	// reap: this run deletes (ModeReap).
+	reap bool
+	// parent is Run's own context, and deadline the end of the budget: the
+	// lease's end (Finish, Suspend, Release) runs on parent, uncancelled,
+	// for at most the reserve (reserve), so a run cut off by its
+	// budget still gives its lease back.
+	parent   context.Context
+	deadline time.Time
+
 	footprintDone bool
 	footprint     *footprint.Report
+	footprintErr  string
 	tablesChecked map[string]bool
 }
 
@@ -266,6 +311,11 @@ func (r *runner) would(a Action) {
 	r.logf("lastmile: would %s", a)
 }
 
+func (r *runner) did(a Action) {
+	r.res.Did = append(r.res.Did, a)
+	r.logf("lastmile: did %s", a)
+}
+
 func (r *runner) skip(why string) {
 	r.res.SkippedReason = why
 	r.logf("lastmile: skipped: %s", why)
@@ -278,6 +328,30 @@ func (r *runner) now() time.Time {
 	return time.Now().UTC()
 }
 
+// defaults fills in o's defaults, and reports what is missing.
+func defaults(o *Options) []string {
+	var missing []string
+	if o.Tool == "" {
+		missing = append(missing, "Tool")
+	}
+	if o.Account == "" {
+		missing = append(missing, "Account")
+	}
+	if o.Grace <= 0 {
+		o.Grace = DefaultGrace
+	}
+	if o.Budget <= 0 {
+		o.Budget = DefaultBudget
+	}
+	if o.MinInterval <= 0 {
+		o.MinInterval = DefaultMinInterval
+	}
+	if o.RetryAfter <= 0 {
+		o.RetryAfter = DefaultRetryAfter
+	}
+	return missing
+}
+
 func (r *runner) run(parent context.Context) {
 	o := &r.o
 	switch o.Mode {
@@ -288,21 +362,14 @@ func (r *runner) run(parent context.Context) {
 		r.skip("disabled (" + EnvVar + "=off)")
 		return
 	case ModeReap:
-		r.warn("reap mode is not available yet (libs#79); running in report mode, which changes nothing")
-		o.Mode = ModeReport
+		r.reap = true
 	default:
 		r.warn("unknown mode %q; running in report mode, which changes nothing", o.Mode)
 		o.Mode = ModeReport
 	}
 	r.res.Mode = o.Mode
 
-	var missing []string
-	if o.Tool == "" {
-		missing = append(missing, "Tool")
-	}
-	if o.Account == "" {
-		missing = append(missing, "Account")
-	}
+	missing := defaults(o)
 	if len(o.Regions) == 0 {
 		missing = append(missing, "Regions")
 	}
@@ -317,15 +384,6 @@ func (r *runner) run(parent context.Context) {
 	if parent.Err() != nil {
 		r.skip("context already done: " + parent.Err().Error())
 		return
-	}
-	if o.Grace <= 0 {
-		o.Grace = DefaultGrace
-	}
-	if o.Budget <= 0 {
-		o.Budget = DefaultBudget
-	}
-	if o.MinInterval <= 0 {
-		o.MinInterval = DefaultMinInterval
 	}
 	if o.StatePath == "" {
 		p, err := DefaultStatePath()
@@ -348,16 +406,11 @@ func (r *runner) run(parent context.Context) {
 		r.warn("%v", err)
 	}
 	now := r.now()
-	var dueScopes []string
-	var next time.Time
-	for _, sc := range scopes {
-		last := st.Runs[stateKey(string(o.Tool), o.Account, sc)].LastRun
-		if due(last, now, o.MinInterval) {
-			dueScopes = append(dueScopes, sc)
-		} else if n := last.Add(o.MinInterval); next.IsZero() || n.Before(next) {
-			next = n
-		}
+	if why, backingOff := st.backoff(string(o.Tool), o.Account, now, o.RetryAfter); backingOff {
+		r.skip(why)
+		return
 	}
+	dueScopes, next := st.dueScopes(string(o.Tool), o.Account, scopes, now, o.MinInterval)
 	if len(dueScopes) == 0 {
 		r.skip(fmt.Sprintf("rate-limited: every scope was checked within %s; next due %s", o.MinInterval, next.Format(time.RFC3339)))
 		return
@@ -366,6 +419,8 @@ func (r *runner) run(parent context.Context) {
 	r.res.Ran = true
 	ctx, cancel := context.WithTimeoutCause(parent, o.Budget, errBudget)
 	defer cancel()
+	r.parent = parent
+	r.deadline, _ = ctx.Deadline()
 	var unfinished []string
 	for _, sc := range dueScopes {
 		key := stateKey(string(o.Tool), o.Account, sc)
@@ -385,7 +440,7 @@ func (r *runner) run(parent context.Context) {
 		st.Runs[key] = rec
 	}
 	if len(unfinished) > 0 {
-		r.warn("%s before %s were checked to the end; they run again on the next invocation", stopReason(ctx), strings.Join(unfinished, ", "))
+		r.warn("%s before %s were checked to the end; they run again after %s", stopReason(ctx), strings.Join(unfinished, ", "), o.RetryAfter)
 	}
 	if err := saveState(o.StatePath, st); err != nil {
 		r.warn("%v", err)
@@ -410,26 +465,51 @@ func stopReason(ctx context.Context) string {
 // scopes returns the regions, deduplicated, then lifecycle.ScopeGlobal if the
 // Client has a control region.
 func (r *runner) scopes() []string {
-	var out []string
+	out, bad := scopesOf(r.o)
+	for _, reg := range bad {
+		r.warn("ignoring region %q", reg)
+	}
+	if len(out) > 0 && out[len(out)-1] == lifecycle.ScopeGlobal {
+		return out
+	}
+	if len(r.o.Residue) > 0 {
+		r.warn("residue not judged: the lifecycle Client has no ControlRegion, so the global scope cannot be read")
+	} else {
+		r.note("global scope skipped: the lifecycle Client has no ControlRegion")
+	}
+	return out
+}
+
+// scopesOf is o's scopes (its regions, deduplicated, then
+// lifecycle.ScopeGlobal if its Client has a control region), and the regions
+// it ignores.
+func scopesOf(o Options) (out, bad []string) {
 	seen := map[string]bool{}
-	for _, reg := range r.o.Regions {
+	for _, reg := range o.Regions {
 		switch {
 		case reg == "" || reg == lifecycle.ScopeGlobal || strings.Contains(reg, "#"):
-			r.warn("ignoring region %q", reg)
+			bad = append(bad, reg)
 		case !seen[reg]:
 			seen[reg] = true
 			out = append(out, reg)
 		}
 	}
-	if _, err := r.o.Lifecycle.RegionFor(lifecycle.ScopeGlobal); err != nil {
-		if len(r.o.Residue) > 0 {
-			r.warn("residue not judged: the lifecycle Client has no ControlRegion, so the global scope cannot be read")
-		} else {
-			r.note("global scope skipped: the lifecycle Client has no ControlRegion")
+	if o.Lifecycle != nil {
+		if _, err := o.Lifecycle.RegionFor(lifecycle.ScopeGlobal); err == nil {
+			out = append(out, lifecycle.ScopeGlobal)
 		}
-		return out
 	}
-	return append(out, lifecycle.ScopeGlobal)
+	return out, bad
+}
+
+// noTeardown reports whether sc is one of Options.NoTeardown.
+func (r *runner) noTeardown(sc string) bool {
+	for _, s := range r.o.NoTeardown {
+		if s == sc {
+			return true
+		}
+	}
+	return false
 }
 
 // scope checks one scope.
@@ -446,41 +526,62 @@ func (r *runner) scope(ctx context.Context, sc string, all []string) {
 		r.warn("read %s: %v", key, err)
 	case lock && !o.Lifecycle.LeaseStale(it):
 		r.note("%s: locked by %s for its maintenance (heartbeat %s), not a teardown; left alone", key, it.Lease.Owner, it.Lease.Heartbeat.Format(time.RFC3339))
+	case lock && r.noTeardown(sc):
+		r.note("%s: a lock by %s went stale (heartbeat %s), not a teardown: nothing to resume; %s tears this scope down itself (NoTeardown)",
+			key, it.Lease.Owner, it.Lease.Heartbeat.Format(time.RFC3339), o.Tool)
 	case lock && !o.FullVisibility:
 		r.note("%s: a lock by %s went stale (heartbeat %s), not a teardown: nothing to resume; idle check skipped: "+
 			"%s has a backstop or cannot read every activity signal (FullVisibility is false)", key, it.Lease.Owner, it.Lease.Heartbeat.Format(time.RFC3339), o.Tool)
 	case lock:
 		r.note("%s: a lock by %s went stale (heartbeat %s), not a teardown: nothing to resume", key, it.Lease.Owner, it.Lease.Heartbeat.Format(time.RFC3339))
 		r.idle(ctx, sc, it, ok)
+	case ok && it.Lease != nil && o.Lifecycle.LeaseStale(it) && r.noTeardown(sc):
+		r.note("%s: %s; left alone: %s tears this scope down itself (NoTeardown)", key, staleDetail(it.Lease), o.Tool)
 	case ok && it.Lease != nil && o.Lifecycle.LeaseStale(it):
-		r.would(Action{
-			Kind:   KindResumeTeardown,
-			Scope:  sc,
-			Region: sc,
-			Target: key,
-			Detail: staleDetail(it.Lease),
-		})
-		r.plan(ctx, sc, r.scopeResources(ctx, sc))
+		r.resume(ctx, sc, it)
 	case ok && it.Lease != nil:
 		r.note("%s: teardown in progress by %s (heartbeat %s); left alone", key, it.Lease.Owner, it.Lease.Heartbeat.Format(time.RFC3339))
+	case r.noTeardown(sc):
+		r.note("%s: idle check skipped: %s tears this scope down itself (NoTeardown)", key, o.Tool)
 	case !o.FullVisibility:
 		r.note("%s: idle check skipped: %s has a backstop or cannot read every activity signal (FullVisibility is false)", key, o.Tool)
 	default:
 		r.idle(ctx, sc, it, ok)
 	}
 
-	if ctx.Err() == nil {
-		r.table(ctx, sc)
-	}
+	// The residue before the table: a reap of it finishes the global item,
+	// which can leave the control region's table empty.
 	if sc == lifecycle.ScopeGlobal && ctx.Err() == nil {
 		r.residue(ctx, all)
 	}
+	if ctx.Err() == nil {
+		r.table(ctx, sc)
+	}
 }
 
-// idle is the idle check of a tool with no backstop, in report mode: what
-// Observe and Claim would do, worked out from Get and the tool's Activity.
-// It reports what their writes would do with the item as it is, and so
-// never a teardown that Claim would refuse.
+// resume handles a teardown whose holder died (a stale lease that is not a
+// lock): in report mode it reports what a resume would delete, and in reap
+// mode it resumes it, if the caller can finish it.
+func (r *runner) resume(ctx context.Context, sc string, it lifecycle.Item) {
+	a := Action{
+		Kind:   KindResumeTeardown,
+		Scope:  sc,
+		Region: sc,
+		Target: lifecycle.ItemKey(r.o.Tool, sc),
+		Detail: staleDetail(it.Lease),
+	}
+	if !r.reap {
+		r.would(a)
+		r.plan(ctx, sc, r.scopeResources(ctx, sc))
+		return
+	}
+	r.resumeReap(ctx, sc, it, a)
+}
+
+// idle is the idle check of a tool with no backstop: in report mode, what
+// Observe and Claim would do, worked out from Get and the tool's Activity
+// (it reports what their writes would do with the item as it is, and so
+// never a teardown that Claim would refuse); in reap mode, those writes.
 func (r *runner) idle(ctx context.Context, sc string, it lifecycle.Item, exists bool) {
 	o := &r.o
 	key := lifecycle.ItemKey(o.Tool, sc)
@@ -498,16 +599,19 @@ func (r *runner) idle(ctx context.Context, sc string, it lifecycle.Item, exists 
 		return
 	}
 	if active {
+		if r.reap && err == nil {
+			r.observeActive(ctx, sc)
+		}
 		r.note("%s: active; nothing to tear down", key)
 		return
 	}
-	// What reap mode would do (libs#79): an idle Observe, then Claim with
-	// the grace. The idle Observe records nothing over a creator's live
-	// mark, and Claim refuses one, and a MarkActive younger than the mark
-	// bound. Otherwise Observe leaves the item IDLE with the idleSince
-	// stored in it, or with one of now when it has none (an ACTIVE item,
-	// however long ago its creators ended, or no item), and Claim measures
-	// the grace from that.
+	// What reap mode does (libs#79): an idle Observe, then Claim with the
+	// grace. The idle Observe records nothing over a creator's live mark,
+	// and Claim refuses one, and a MarkActive younger than the mark bound.
+	// Otherwise Observe leaves the item IDLE with the idleSince stored in
+	// it, or with one of now when it has none (an ACTIVE item, however long
+	// ago its creators ended, or no item), and Claim measures the grace from
+	// that.
 	var idleSince time.Time
 	if exists {
 		if why := inUseBy(o.Lifecycle, it); why != "" {
@@ -516,11 +620,15 @@ func (r *runner) idle(ctx context.Context, sc string, it lifecycle.Item, exists 
 		}
 		idleSince = it.IdleSince
 	}
+	if !exists && len(r.scopeResources(ctx, sc)) == 0 {
+		r.note("%s: no lifecycle item and nothing in the footprint", key)
+		return
+	}
+	if r.reap {
+		r.idleReap(ctx, sc)
+		return
+	}
 	if idleSince.IsZero() {
-		if !exists && len(r.scopeResources(ctx, sc)) == 0 {
-			r.note("%s: no lifecycle item and nothing in the footprint", key)
-			return
-		}
 		r.note("%s: idle; Observe would start the %s grace now (report mode does not write it)", key, o.Grace)
 		return
 	}
@@ -560,7 +668,7 @@ func inUseBy(lc *lifecycle.Client, it lifecycle.Item) string {
 }
 
 // table reports an empty lifecycle table in the scope's region, once per
-// region.
+// region, and in reap mode closes it.
 func (r *runner) table(ctx context.Context, sc string) {
 	region, err := r.o.Lifecycle.RegionFor(sc)
 	if err != nil || r.tablesChecked[region] {
@@ -576,33 +684,53 @@ func (r *runner) table(ctx context.Context, sc string) {
 		r.warn("list %s in %s: %v", lifecycle.TableName, region, err)
 	case !exists:
 	case len(items) == 0:
-		r.would(Action{Kind: KindCloseTable, Scope: sc, Region: region, Target: lifecycle.TableName,
-			Detail: "no tool item left; CloseTableIfEmpty re-checks under its sentinel"})
+		a := Action{Kind: KindCloseTable, Scope: sc, Region: region, Target: lifecycle.TableName,
+			Detail: "no tool item left; CloseTableIfEmpty re-checks under its sentinel"}
+		if r.reap {
+			r.closeTable(ctx, a)
+			return
+		}
+		r.would(a)
 	default:
 		r.note("%s in %s holds %d tool item(s); kept", lifecycle.TableName, region, len(items))
 	}
 }
 
 // residue reports the tool's residue as removable once no lifecycle item of
-// the tool remains in any scope.
+// the tool remains in any scope, and in reap mode removes it.
 func (r *runner) residue(ctx context.Context, all []string) {
 	o := &r.o
 	if len(o.Residue) == 0 {
 		return
 	}
+	if !r.noResidueItems(ctx, all, "residue kept") {
+		return
+	}
+	if r.reap {
+		r.residueReap(ctx, all)
+		return
+	}
+	r.plan(ctx, lifecycle.ScopeGlobal, o.Residue)
+}
+
+// noResidueItems reports whether no lifecycle item of the tool remains in
+// any of all, with a note (prefixed why) or a warning when one does or a read
+// fails.
+func (r *runner) noResidueItems(ctx context.Context, all []string, why string) bool {
+	o := &r.o
 	for _, sc := range all {
 		key := lifecycle.ItemKey(o.Tool, sc)
 		it, ok, err := call2(ctx, func() (lifecycle.Item, bool, error) { return o.Lifecycle.Get(ctx, o.Tool, sc) })
 		if err != nil {
 			r.warn("residue not judged: read %s: %v", key, err)
-			return
+			return false
 		}
 		if ok {
-			r.note("residue kept: %s remains (state %s)", key, it.State)
-			return
+			r.note("%s: %s remains (state %s)", why, key, it.State)
+			return false
 		}
 	}
-	r.plan(ctx, lifecycle.ScopeGlobal, o.Residue)
+	return true
 }
 
 // scopeResources returns the footprint's resources in scope, loading the
@@ -627,55 +755,94 @@ func (r *runner) scopeResources(ctx context.Context, sc string) []footprint.Reso
 }
 
 // loadFootprint calls the tool's Footprint, and returns its report if it is
-// for this tool and account.
+// for this tool and account. Why it returned none, or why the one it returned
+// is incomplete (its warnings), is kept in footprintErr: reap mode claims
+// nothing on a footprint it cannot trust to list everything.
 func (r *runner) loadFootprint(ctx context.Context) *footprint.Report {
 	o := &r.o
 	if o.Footprint == nil {
+		r.footprintErr = "no Footprint"
 		r.note("no Footprint: plans list no resources")
 		return nil
 	}
 	rep, err := call1(ctx, func() (*footprint.Report, error) { return o.Footprint(ctx) })
 	switch {
 	case err != nil:
+		r.footprintErr = "the footprint failed: " + err.Error()
 		r.warn("footprint: %v", err)
 		return nil
 	case rep == nil:
+		r.footprintErr = "the footprint returned no report"
 		r.warn("footprint: no report")
 		return nil
 	case rep.Tool != o.Tool || rep.Account != o.Account:
+		r.footprintErr = "the footprint is for another tool or account"
 		r.warn("footprint: report is for %s in %q, not %s in %q; ignored", rep.Tool, rep.Account, o.Tool, o.Account)
 		return nil
 	}
 	for _, w := range rep.Warnings {
 		r.warn("footprint: %s", w)
 	}
+	if len(rep.Warnings) > 0 {
+		r.footprintErr = "the footprint is incomplete: " + strings.Join(rep.Warnings, "; ")
+	}
 	return rep
 }
 
+// deleter is the Options' Deleter, or asPlanned without one.
+func (r *runner) deleter() (footprint.Deleter, string) {
+	if r.o.Deleter == nil {
+		return asPlanned{}, "not re-checked live: no Deleter"
+	}
+	return r.o.Deleter, ""
+}
+
 // plan works out, with footprint.Execute in report mode, which of resources
-// a teardown in sc would delete.
+// a teardown in sc would delete, and reports it.
 func (r *runner) plan(ctx context.Context, sc string, resources []footprint.Resource) {
-	o := &r.o
 	if len(resources) == 0 {
 		r.note("%s: no resources to plan", sc)
 		return
 	}
+	p, out := r.planned(ctx, sc, resources)
+	if out == nil {
+		return
+	}
+	r.reportRows(sc, p, out, "")
+}
+
+// planned is the plan of resources and its footprint.Execute in report mode
+// (which calls only Describe), or nil (with a warning) if it could not be
+// made.
+func (r *runner) planned(ctx context.Context, sc string, resources []footprint.Resource) (*footprint.Plan, *footprint.Result) {
+	o := &r.o
 	p, err := footprint.NewPlan(o.Tool, o.Patterns, resources)
 	if err != nil {
 		r.warn("%s: plan: %v", sc, err)
-		return
+		return nil, nil
 	}
-	d, detail := o.Deleter, ""
-	if d == nil {
-		d, detail = asPlanned{}, "not re-checked live: no Deleter"
-	}
+	d, _ := r.deleter()
 	// ModeReport, always, with no lease: Execute then calls only Describe.
 	out, err := call1(ctx, func() (*footprint.Result, error) {
 		return footprint.Execute(ctx, p, footprint.ModeReport, d, nil)
 	})
 	if out == nil {
 		r.warn("%s: plan: %v", sc, err)
-		return
+		return p, nil
+	}
+	return p, out
+}
+
+// reportRows records a report-mode plan: a would-delete for each step that
+// would delete (with extra appended to its detail), a warning for each that
+// failed, and a note for the rest.
+func (r *runner) reportRows(sc string, p *footprint.Plan, out *footprint.Result, extra string) {
+	_, detail := r.deleter()
+	if extra != "" {
+		if detail != "" {
+			detail += "; "
+		}
+		detail += extra
 	}
 	for i, a := range out.Actions {
 		res := p.Steps[i].Resource
@@ -691,8 +858,8 @@ func (r *runner) plan(ctx context.Context, sc string, resources []footprint.Reso
 }
 
 // asPlanned is the Deleter used when the tool gives none: Describe reports
-// the resource as planned, and Delete refuses. Execute in report mode never
-// calls Delete.
+// the resource as planned, and Delete refuses. It is no footprint.Prober, so
+// reap mode claims nothing with it.
 type asPlanned struct{}
 
 func (asPlanned) Describe(_ context.Context, r footprint.Resource) (footprint.Resource, error) {
