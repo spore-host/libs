@@ -26,10 +26,10 @@ import (
 // And "in use" a reader can judge. Writers only add or remove what keeps an
 // item in use (a creator's mark, Mark until its MarkDone; a hold, AddHold
 // until RemoveHold; a pulse, MarkActive) and stamp when they did (and an
-// active Observe or a Release stamps the time too); none of them ever sets an item IDLE. Whether an
-// item is in use, and since when it has been idle, is the reader's to judge,
-// from those times (InUse, IdleSince): an item a writer could not finish
-// with ages out by itself.
+// active Observe, an ActivateIfUnchanged or a Release stamps the time too);
+// none of them ever sets an item IDLE. Whether an item is in use, and since
+// when it has been idle, is the reader's to judge, from those times (InUse,
+// IdleSince): an item a writer could not finish with ages out by itself.
 
 // ErrChanged is what a conditional write returns when the item is no longer
 // what the caller read.
@@ -52,8 +52,8 @@ type Expect struct {
 	LeaseToken string
 	// LastActivity is the item's LastActivityAt, the one change detector:
 	// every write that changes what keeps the item in use (a mark made,
-	// refreshed or ended, a hold, MarkActive, an active Observe, a Release)
-	// stamps it.
+	// refreshed or ended, a hold, MarkActive, an active Observe,
+	// ActivateIfUnchanged, a Release) stamps it.
 	LastActivity time.Time
 }
 
@@ -619,6 +619,85 @@ func (c *Client) RemoveIfUnchanged(ctx context.Context, tool tags.Tool, scope st
 	return nil
 }
 
+// ActivateIfUnchanged records tool active in scope, as the caller judged it:
+// if the item is still exactly e, with no live lease, it becomes ACTIVE,
+// with lastActivityAt now and no idleSince, as a Release leaves it, so its
+// grace starts over from now. It is the active Observe of a backstop that
+// read the item, then saw activity or could not see all of it: an active
+// Observe removes any lease, so a teardown that claimed the item since the
+// read would lose its lease to it, where this refuses (spore-host/calque#254).
+//
+// It writes nothing else. It takes no lease (a stale one, as judged, it
+// removes, as MarkActive does), adds no pulse and no mark, and leaves the
+// epoch, the holds and the marks as they are; it clears Incomplete, as all
+// activity does. It never creates the item or the table: e must be an item
+// that was read (e.Exists), and one gone since, or gone with its table, is
+// ErrChanged. Any other change since (a creator's activation or hold, a claim
+// or a lock, a release, a mark refreshed or ended) refuses it too, and so
+// does a live lease (one taken since, or one judged stale that its holder
+// has renewed since): ErrChanged, with nothing written. The caller takes the
+// item for in use.
+//
+// It checks the closing sentinel in the same transaction: a live closer's is
+// ErrTableClosing. A stale one (its closer died) it removes and writes again,
+// once; one back after that is ErrTableClosing. It never waits: a throttle or
+// a conflicting transaction is its error, not tried again, for the caller's
+// next run.
+func (c *Client) ActivateIfUnchanged(ctx context.Context, tool tags.Tool, scope string, e Expect) error {
+	if !e.Exists {
+		return errors.New("lifecycle: activate: only an item that exists, as read, can be activated")
+	}
+	a, _, key, err := c.target(tool, scope)
+	if err != nil {
+		return err
+	}
+	for cleared := false; ; cleared = true {
+		now := c.now()
+		nm := names(attrIdleSince, attrIncomplete, attrHeartbeat)
+		vals := map[string]types.AttributeValue{":active": s(string(StateActive)), ":now": s(formatTime(now)), ":stale": s(c.staleBefore(now))}
+		// e's state clause refuses an absent item (a comparison with a
+		// missing attribute is false), so the update never creates one.
+		cond := e.cond(nm, vals) + " AND " + noLiveLease
+		_, err = a.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{TransactItems: []types.TransactWriteItem{
+			sentinelAbsent(),
+			{Update: &types.Update{
+				TableName: aws.String(TableName),
+				Key:       keyOf(key),
+				UpdateExpression: aws.String("SET #state = :active, #lastActivityAt = :now" + stamp(StateActive, false, nm, vals) +
+					" REMOVE #idleSince, #lease, #incomplete"),
+				ConditionExpression:       aws.String(cond),
+				ExpressionAttributeNames:  nm,
+				ExpressionAttributeValues: vals,
+			}},
+		}})
+		if err == nil {
+			return nil
+		}
+		if isNotFound(err) {
+			return fmt.Errorf("lifecycle: activate %s: the table is gone: %w", key, ErrChanged)
+		}
+		b, cerr := classifyCancel(err)
+		switch {
+		case cerr != nil:
+			return fmt.Errorf("lifecycle: activate %s: %w", key, cerr)
+		case b.what == "sentinel" && !cleared && c.sentinelStale(b.item, c.now()):
+			clear, clearErr := c.clearStaleSentinel(ctx, a, c.now())
+			switch {
+			case clearErr != nil:
+				return fmt.Errorf("lifecycle: activate %s: %w", key, clearErr)
+			case !clear:
+				return fmt.Errorf("lifecycle: activate %s: %w", key, ErrTableClosing)
+			}
+		case b.what == "sentinel":
+			return fmt.Errorf("lifecycle: activate %s: %w", key, ErrTableClosing)
+		case b.what == "lease":
+			return fmt.Errorf("lifecycle: activate %s: %w", key, ErrChanged)
+		default:
+			return fmt.Errorf("lifecycle: activate %s: a conflicting transaction", key)
+		}
+	}
+}
+
 // LockIfUnchanged takes a lease on the item without changing its state, if
 // the item is still exactly e, is not TEARDOWN, and no live lease is on it: a short exclusion,
 // for maintenance a backstop must not race (lagotto#340: deleting a region's
@@ -737,7 +816,7 @@ func (c *Client) adoptID() string {
 // IDLE (keeping its idleSince), marked incomplete, with no lease, so no
 // creator waits for it, and the next backstop resumes the teardown (it reads
 // Item.Incomplete). Any activity (MarkActive, Mark, AddHold, an active
-// Observe), a Claim and a Release clear the mark.
+// Observe, ActivateIfUnchanged), a Claim and a Release clear the mark.
 func (l *Lease) Suspend(ctx context.Context) error {
 	if l.lock {
 		return fmt.Errorf("lifecycle: suspend %s: %w", l.key, ErrNotALock)

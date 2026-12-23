@@ -72,7 +72,7 @@ type Item struct {
 	PulseAt time.Time
 	// LastActivityAt is the last change to what keeps the item in use: a
 	// mark added or removed, a hold added or removed, a MarkActive, an
-	// active Observe, a Release.
+	// active Observe, an ActivateIfUnchanged, a Release.
 	LastActivityAt time.Time
 	// StampState and StampEpoch are the state and epoch the last write that
 	// set the state left (every write of this package stamps them). An item
