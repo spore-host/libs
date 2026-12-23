@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.62.0] - 2026-12-23
+
 ### Added
 
 - **`lifecycle.Client.ActivateIfUnchanged(ctx, tool, scope, e)`**: records an item active only if it is still what the caller read (`Expect`). The item becomes ACTIVE, with `lastActivityAt` now and no `idleSince`, so its grace starts over, but only when it exists, is unchanged, and has no live lease. It is for a backstop that read an item and then saw activity, or could not see all of it, and must not take the lease of a teardown that claimed the item since its read: an active `Observe` removes any lease (spore-host/calque#254). Nothing else changes. It takes no lease (it removes a stale one it read, as `MarkActive` does), adds no pulse or mark, and leaves the epoch, holds and marks alone; it clears `Incomplete`, as all activity does. It never creates the item or the table. A change since the read, including a live lease, gives `ErrChanged` and writes nothing, as does an item or table gone since. An `Expect` of an absent item is an error, and nothing is sent. It checks the closing sentinel in the same transaction: a live closer's gives `ErrTableClosing`; a stale one is removed once and the write is tried again. It never waits, and it does not retry a throttle or a conflicting transaction.
@@ -680,7 +682,8 @@ of this and earlier tags (`update`, `i18n`, `catalog`, `pricing` packages).
 
 ---
 
-[Unreleased]: https://github.com/spore-host/libs/compare/v0.61.0...HEAD
+[Unreleased]: https://github.com/spore-host/libs/compare/v0.62.0...HEAD
+[0.62.0]: https://github.com/spore-host/libs/compare/v0.61.0...v0.62.0
 [0.61.0]: https://github.com/spore-host/libs/compare/v0.60.0...v0.61.0
 [0.60.0]: https://github.com/spore-host/libs/compare/v0.59.0...v0.60.0
 [0.59.0]: https://github.com/spore-host/libs/compare/v0.58.0...v0.59.0
