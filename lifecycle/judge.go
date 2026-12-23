@@ -54,19 +54,19 @@ func boundOr(markBound, def time.Duration) time.Duration {
 // latest of
 //
 //   - LastActivityAt (a mark added or removed, a hold added or removed, a
-//     MarkActive, an active Observe, a Release, and an idle Observe that
-//     ended what no time on the item recorded);
+//     MarkActive, an active Observe, an ActivateIfUnchanged, a Release, and
+//     an idle Observe that ended what no time on the item recorded);
 //   - each mark's time (for one with none, as InUse measures it) plus
 //     markBound, and PulseAt plus markBound;
 //   - the lease's heartbeat plus DefaultStaleAfter;
 //   - the stored IdleSince: when the item was first recorded idle since its
 //     last activation (an idle Observe or SetIdleIfUnchanged, of any
 //     version). Every activation of every version (MarkActive, Mark,
-//     AddHold), every active Observe and every Release removes it, so it is
-//     never earlier than an activation an older client recorded no time for
-//     (libs#96): a v0.55.0 MarkActive leaves lastActivityAt as it was, and
-//     a v0.56.0 or v0.57.0 idle write that then stamps the state makes the
-//     item timed again.
+//     AddHold), every active Observe, every ActivateIfUnchanged and every
+//     Release removes it, so it is never earlier than an activation an
+//     older client recorded no time for (libs#96): a v0.55.0 MarkActive
+//     leaves lastActivityAt as it was, and a v0.56.0 or v0.57.0 idle write
+//     that then stamps the state makes the item timed again.
 //
 // So an item recorded IDLE is idle from no earlier than its first idle
 // record since its last activation, as Claim (and ClaimIfUnchanged with a
