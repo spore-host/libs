@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`tags.Claims` and `tags.ClaimedByOther`** (libs#87): the tools a resource's tags name as owners. That is the tool `spore-host:managed-by` names, plus each tool one of whose legacy ownership tags it carries: `spawn:managed=true` or `spawn:created-by`, `lagotto:managed`, `calque:managed=true`. `ClaimedByOther(t, tool)` gives the first owner other than `tool`. The rule: a tool never adds its ownership tags to a resource `ClaimedByOther` reports for it, and never rewrites another tool's `spore-host:managed-by`. **`footprint.Deletable` is unchanged for now.** spawn's library stamps its legacy tags on what it creates for other tools (calque's real-run role and profile), and refusing those would leave their owner unable to remove them. Deletion follows once spawn stamps only its own resources.
+
 ## [0.63.0] - 2026-12-29
 
 ### Added
