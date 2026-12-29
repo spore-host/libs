@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.63.0] - 2026-12-29
+
 ### Added
 
 - **`lastmile.Result.Notice()`** (libs#110): the one line a tool prints to stderr, whatever its verbosity, after a last-mile run that deleted something: `<tool>: removed N unused <tool> resources (idle 24h): <names>; set SPORE_LASTMILE=report to keep them`. It counts each resource deleted and each lifecycle table closed, lists at most five names (then "and N more"), and is empty for every other run: report mode, a skipped or blocked run, one that only claimed a lease, one that deleted nothing. One place decides it, so spawn, calque and lagotto say the same thing: `lastmile.NoticeLine(tool, grace, names)` builds the line, and `Result.Removed()` names what `Run` removed, for a tool that deletes more of its own beside `Run` (lagotto's account-wide teardown) to add to. `Result.Grace` records the grace the run judged idleness by.
@@ -686,7 +688,8 @@ of this and earlier tags (`update`, `i18n`, `catalog`, `pricing` packages).
 
 ---
 
-[Unreleased]: https://github.com/spore-host/libs/compare/v0.62.0...HEAD
+[Unreleased]: https://github.com/spore-host/libs/compare/v0.63.0...HEAD
+[0.63.0]: https://github.com/spore-host/libs/compare/v0.62.0...v0.63.0
 [0.62.0]: https://github.com/spore-host/libs/compare/v0.61.0...v0.62.0
 [0.61.0]: https://github.com/spore-host/libs/compare/v0.60.0...v0.61.0
 [0.60.0]: https://github.com/spore-host/libs/compare/v0.59.0...v0.60.0
