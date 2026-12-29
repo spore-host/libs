@@ -265,11 +265,11 @@ func (r Result) Notice() string {
 	return NoticeLine(r.Tool, r.Grace, r.Removed())
 }
 
-// Removed names, once each and in order, what the run removed: each resource
-// deleted (KindDelete; its Name, else its Target) and each lifecycle table
-// closed (KindCloseTable; "<table> (<region>)"). A tool that deletes more of
-// its own beside Run (lagotto's account-wide teardown) appends those names
-// and passes the lot to NoticeLine.
+// Removed names, in order, what the run removed: each resource deleted
+// (KindDelete; its Name, else its Target) and each lifecycle table closed
+// (KindCloseTable; "<table> (<region>)"). NoticeLine drops repeats. A tool
+// that deletes more of its own beside Run (lagotto's account-wide teardown)
+// appends those names and passes the lot to NoticeLine.
 func (r Result) Removed() []string {
 	var names []string
 	for _, a := range r.Did {
