@@ -225,6 +225,9 @@ type Result struct {
 	// Warnings are every error Run met. None of them is fatal.
 	Warnings []string      `json:"warnings"`
 	Duration time.Duration `json:"duration"`
+	// Grace is the grace Run judged idleness by (Options.Grace, defaulted),
+	// for Notice. Zero when Run skipped before reading its options.
+	Grace time.Duration `json:"grace,omitempty"`
 }
 
 // Summary is a one-line account of the run, for a debug or verbose log.
@@ -245,6 +248,70 @@ func (r Result) Summary() string {
 		s += fmt.Sprintf(" warnings=%d", len(r.Warnings))
 	}
 	return s + fmt.Sprintf(" in %s", r.Duration.Round(time.Millisecond))
+}
+
+// noticeNames is how many names Notice lists before "and N more".
+const noticeNames = 5
+
+// Notice is the one line a tool prints to stderr after a run that deleted
+// something, whatever its verbosity (libs#110): a person whose account just
+// changed is told what went and how to stop it. It counts each resource
+// deleted (KindDelete) and each lifecycle table closed (KindCloseTable),
+// and is "" for every other run: report mode, a skipped or blocked run, a
+// run that only claimed a lease, and one that deleted nothing. Every tool's
+// last mile prints it the same way, so spawn, calque and lagotto match.
+func (r Result) Notice() string {
+	if r.Mode != ModeReap {
+		return ""
+	}
+	var names []string
+	seen := map[string]bool{}
+	for _, a := range r.Did {
+		var name string
+		switch a.Kind {
+		case KindDelete:
+			name = a.Name
+			if name == "" {
+				name = a.Target
+			}
+		case KindCloseTable:
+			name = a.Target + " (" + a.Region + ")"
+		default:
+			continue
+		}
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	list := names
+	more := ""
+	if len(list) > noticeNames {
+		more = fmt.Sprintf(" and %d more", len(list)-noticeNames)
+		list = list[:noticeNames]
+	}
+	noun := "resources"
+	if len(names) == 1 {
+		noun = "resource"
+	}
+	grace := r.Grace
+	if grace <= 0 {
+		grace = DefaultGrace
+	}
+	return fmt.Sprintf("%s: removed %d unused %s %s (idle %s): %s%s; set %s=report to keep them",
+		r.Tool, len(names), r.Tool, noun, graceText(grace), strings.Join(list, ", "), more, EnvVar)
+}
+
+// graceText is d in hours when it is whole hours ("24h"), else as
+// time.Duration prints it.
+func graceText(d time.Duration) string {
+	if d%time.Hour == 0 {
+		return fmt.Sprintf("%dh", d/time.Hour)
+	}
+	return d.String()
 }
 
 // errBudget is the cause of the budget context.
@@ -370,6 +437,7 @@ func (r *runner) run(parent context.Context) {
 	r.res.Mode = o.Mode
 
 	missing := defaults(o)
+	r.res.Grace = o.Grace
 	if len(o.Regions) == 0 {
 		missing = append(missing, "Regions")
 	}

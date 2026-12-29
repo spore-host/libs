@@ -1130,6 +1130,9 @@ func TestReportModeChangesNothing(t *testing.T) {
 			if len(r.Did) != 0 {
 				t.Errorf("Did = %v", r.Did)
 			}
+			if n := r.Notice(); n != "" {
+				t.Errorf("report mode Notice = %q, want silence (libs#110)", n)
+			}
 			if !reflect.DeepEqual(w.raw(west, west), before) {
 				t.Error("the stale item changed")
 			}

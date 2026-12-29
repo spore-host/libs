@@ -187,6 +187,13 @@ func TestReapResumesAStaleTeardown(t *testing.T) {
 	if !strings.Contains(r.Summary(), "lastmile REAP tool=lagotto account=123456789012 would=0 did=4") {
 		t.Errorf("Summary = %q", r.Summary())
 	}
+	// libs#110: the run deleted two resources and closed the table, so the
+	// tool prints one line, whatever its verbosity.
+	if n := r.Notice(); !strings.HasPrefix(n, "lagotto: removed 3 unused lagotto resources (idle 24h): ") ||
+		!strings.HasSuffix(n, "; set SPORE_LASTMILE=report to keep them") ||
+		!strings.Contains(n, lifecycle.TableName+" ("+west+")") {
+		t.Errorf("Notice = %q", n)
+	}
 }
 
 // TestReapRefusesWhatItCannotFinish (libs#79 follow-up 1): the finish check.
