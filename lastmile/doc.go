@@ -266,8 +266,11 @@
 //   - Logf: the tool's debug or verbose logger. The default discards, so a
 //     user sees nothing unless they ask.
 //
-// Then ignore the Result, or print Result.Summary() under --verbose. The call
-// must never change the command's exit code or its stdout: never return an
+// Then print Result.Notice() to stderr when it is not empty, whatever the
+// verbosity: it is one line, and only after a reap run that deleted
+// something, so a person whose account just changed is told what went and
+// how to keep it next time (libs#110). Print Result.Summary() under
+// --verbose, or ignore the rest of the Result. The call must never change the command's exit code or its stdout: never return an
 // error because of it, never print to stdout, and if the main command failed,
 // still exit with the main command's status. Something like:
 //
@@ -289,5 +292,8 @@
 //			Logf:      debugLog.Printf,
 //		})
 //		debugLog.Print(res.Summary())
+//		if n := res.Notice(); n != "" {
+//			fmt.Fprintln(os.Stderr, n)
+//		}
 //	}
 package lastmile

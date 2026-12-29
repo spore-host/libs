@@ -225,6 +225,9 @@ type Result struct {
 	// Warnings are every error Run met. None of them is fatal.
 	Warnings []string      `json:"warnings"`
 	Duration time.Duration `json:"duration"`
+	// Grace is the grace Run judged idleness by (Options.Grace, defaulted),
+	// for Notice. Zero when Run skipped before reading its options.
+	Grace time.Duration `json:"grace,omitempty"`
 }
 
 // Summary is a one-line account of the run, for a debug or verbose log.
@@ -245,6 +248,88 @@ func (r Result) Summary() string {
 		s += fmt.Sprintf(" warnings=%d", len(r.Warnings))
 	}
 	return s + fmt.Sprintf(" in %s", r.Duration.Round(time.Millisecond))
+}
+
+// noticeNames is how many names Notice lists before "and N more".
+const noticeNames = 5
+
+// Notice is the one line a tool prints to stderr after a run that deleted
+// something, whatever its verbosity (libs#110): a person whose account just
+// changed is told what went and how to stop it. It is NoticeLine over
+// Removed, and "" for every other run: report mode, a skipped or blocked
+// run, a run that only claimed a lease, and one that deleted nothing.
+func (r Result) Notice() string {
+	if r.Mode != ModeReap {
+		return ""
+	}
+	return NoticeLine(r.Tool, r.Grace, r.Removed())
+}
+
+// Removed names, in order, what the run removed: each resource deleted
+// (KindDelete; its Name, else its Target) and each lifecycle table closed
+// (KindCloseTable; "<table> (<region>)"). NoticeLine drops repeats. A tool
+// that deletes more of its own beside Run (lagotto's account-wide teardown)
+// appends those names and passes the lot to NoticeLine.
+func (r Result) Removed() []string {
+	var names []string
+	for _, a := range r.Did {
+		switch a.Kind {
+		case KindDelete:
+			if a.Name != "" {
+				names = append(names, a.Name)
+			} else {
+				names = append(names, a.Target)
+			}
+		case KindCloseTable:
+			names = append(names, a.Target+" ("+a.Region+")")
+		}
+	}
+	return names
+}
+
+// NoticeLine is the notice for tool's last mile having removed names after
+// grace of idleness (DefaultGrace when not positive), "" when names is
+// empty. Each name is counted and listed once; at most five are listed, then
+// "and N more". Every tool's last mile prints it the same way, so spawn,
+// calque and lagotto match:
+//
+//	lagotto: removed 2 unused lagotto resources (idle 24h): lagotto-instance-role, lagotto-cli-user; set SPORE_LASTMILE=report to keep them
+func NoticeLine(tool tags.Tool, grace time.Duration, names []string) string {
+	var list []string
+	seen := map[string]bool{}
+	for _, n := range names {
+		if n != "" && !seen[n] {
+			seen[n] = true
+			list = append(list, n)
+		}
+	}
+	if len(list) == 0 {
+		return ""
+	}
+	count := len(list)
+	more := ""
+	if count > noticeNames {
+		more = fmt.Sprintf(" and %d more", count-noticeNames)
+		list = list[:noticeNames]
+	}
+	noun := "resources"
+	if count == 1 {
+		noun = "resource"
+	}
+	if grace <= 0 {
+		grace = DefaultGrace
+	}
+	return fmt.Sprintf("%s: removed %d unused %s %s (idle %s): %s%s; set %s=report to keep them",
+		tool, count, tool, noun, graceText(grace), strings.Join(list, ", "), more, EnvVar)
+}
+
+// graceText is d in hours when it is whole hours ("24h"), else as
+// time.Duration prints it.
+func graceText(d time.Duration) string {
+	if d%time.Hour == 0 {
+		return fmt.Sprintf("%dh", d/time.Hour)
+	}
+	return d.String()
 }
 
 // errBudget is the cause of the budget context.
@@ -370,6 +455,7 @@ func (r *runner) run(parent context.Context) {
 	r.res.Mode = o.Mode
 
 	missing := defaults(o)
+	r.res.Grace = o.Grace
 	if len(o.Regions) == 0 {
 		missing = append(missing, "Regions")
 	}
