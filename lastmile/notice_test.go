@@ -55,4 +55,17 @@ func TestNotice(t *testing.T) {
 			t.Errorf("Notice() = %q", got)
 		}
 	})
+
+	t.Run("NoticeLine: another teardown's names added, blanks and repeats dropped", func(t *testing.T) {
+		r := lastmile.Result{Mode: lastmile.ModeReap, Tool: tags.ToolLagotto,
+			Did: []lastmile.Action{{Kind: lastmile.KindCloseTable, Target: "spore-host-lifecycle", Region: "us-east-1"}}}
+		names := append(r.Removed(), "lagotto-instance-role", "", "lagotto-instance-role")
+		want := "lagotto: removed 2 unused lagotto resources (idle 24h): spore-host-lifecycle (us-east-1), lagotto-instance-role; set SPORE_LASTMILE=report to keep them"
+		if got := lastmile.NoticeLine(tags.ToolLagotto, 0, names); got != want {
+			t.Errorf("NoticeLine() =\n  %q\nwant\n  %q", got, want)
+		}
+		if got := lastmile.NoticeLine(tags.ToolLagotto, 0, []string{""}); got != "" {
+			t.Errorf("NoticeLine of no names = %q", got)
+		}
+	})
 }

@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`lastmile.Result.Notice()`** (libs#110): the one line a tool prints to stderr, whatever its verbosity, after a last-mile run that deleted something: `<tool>: removed N unused <tool> resources (idle 24h): <names>; set SPORE_LASTMILE=report to keep them`. It counts each resource deleted and each lifecycle table closed, lists at most five names (then "and N more"), and is empty for every other run: report mode, a skipped or blocked run, one that only claimed a lease, one that deleted nothing. One place decides it, so spawn, calque and lagotto say the same thing. `Result.Grace` records the grace the run judged idleness by.
+- **`lastmile.Result.Notice()`** (libs#110): the one line a tool prints to stderr, whatever its verbosity, after a last-mile run that deleted something: `<tool>: removed N unused <tool> resources (idle 24h): <names>; set SPORE_LASTMILE=report to keep them`. It counts each resource deleted and each lifecycle table closed, lists at most five names (then "and N more"), and is empty for every other run: report mode, a skipped or blocked run, one that only claimed a lease, one that deleted nothing. One place decides it, so spawn, calque and lagotto say the same thing: `lastmile.NoticeLine(tool, grace, names)` builds the line, and `Result.Removed()` names what `Run` removed, for a tool that deletes more of its own beside `Run` (lagotto's account-wide teardown) to add to. `Result.Grace` records the grace the run judged idleness by.
 
 ## [0.62.0] - 2026-12-23
 

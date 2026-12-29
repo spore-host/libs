@@ -255,54 +255,72 @@ const noticeNames = 5
 
 // Notice is the one line a tool prints to stderr after a run that deleted
 // something, whatever its verbosity (libs#110): a person whose account just
-// changed is told what went and how to stop it. It counts each resource
-// deleted (KindDelete) and each lifecycle table closed (KindCloseTable),
-// and is "" for every other run: report mode, a skipped or blocked run, a
-// run that only claimed a lease, and one that deleted nothing. Every tool's
-// last mile prints it the same way, so spawn, calque and lagotto match.
+// changed is told what went and how to stop it. It is NoticeLine over
+// Removed, and "" for every other run: report mode, a skipped or blocked
+// run, a run that only claimed a lease, and one that deleted nothing.
 func (r Result) Notice() string {
 	if r.Mode != ModeReap {
 		return ""
 	}
+	return NoticeLine(r.Tool, r.Grace, r.Removed())
+}
+
+// Removed names, once each and in order, what the run removed: each resource
+// deleted (KindDelete; its Name, else its Target) and each lifecycle table
+// closed (KindCloseTable; "<table> (<region>)"). A tool that deletes more of
+// its own beside Run (lagotto's account-wide teardown) appends those names
+// and passes the lot to NoticeLine.
+func (r Result) Removed() []string {
 	var names []string
-	seen := map[string]bool{}
 	for _, a := range r.Did {
-		var name string
 		switch a.Kind {
 		case KindDelete:
-			name = a.Name
-			if name == "" {
-				name = a.Target
+			if a.Name != "" {
+				names = append(names, a.Name)
+			} else {
+				names = append(names, a.Target)
 			}
 		case KindCloseTable:
-			name = a.Target + " (" + a.Region + ")"
-		default:
-			continue
-		}
-		if !seen[name] {
-			seen[name] = true
-			names = append(names, name)
+			names = append(names, a.Target+" ("+a.Region+")")
 		}
 	}
-	if len(names) == 0 {
+	return names
+}
+
+// NoticeLine is the notice for tool's last mile having removed names after
+// grace of idleness (DefaultGrace when not positive), "" when names is
+// empty. Each name is counted and listed once; at most five are listed, then
+// "and N more". Every tool's last mile prints it the same way, so spawn,
+// calque and lagotto match:
+//
+//	lagotto: removed 2 unused lagotto resources (idle 24h): lagotto-instance-role, lagotto-cli-user; set SPORE_LASTMILE=report to keep them
+func NoticeLine(tool tags.Tool, grace time.Duration, names []string) string {
+	var list []string
+	seen := map[string]bool{}
+	for _, n := range names {
+		if n != "" && !seen[n] {
+			seen[n] = true
+			list = append(list, n)
+		}
+	}
+	if len(list) == 0 {
 		return ""
 	}
-	list := names
+	count := len(list)
 	more := ""
-	if len(list) > noticeNames {
-		more = fmt.Sprintf(" and %d more", len(list)-noticeNames)
+	if count > noticeNames {
+		more = fmt.Sprintf(" and %d more", count-noticeNames)
 		list = list[:noticeNames]
 	}
 	noun := "resources"
-	if len(names) == 1 {
+	if count == 1 {
 		noun = "resource"
 	}
-	grace := r.Grace
 	if grace <= 0 {
 		grace = DefaultGrace
 	}
 	return fmt.Sprintf("%s: removed %d unused %s %s (idle %s): %s%s; set %s=report to keep them",
-		r.Tool, len(names), r.Tool, noun, graceText(grace), strings.Join(list, ", "), more, EnvVar)
+		tool, count, tool, noun, graceText(grace), strings.Join(list, ", "), more, EnvVar)
 }
 
 // graceText is d in hours when it is whole hours ("24h"), else as
