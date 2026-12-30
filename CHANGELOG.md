@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.65.0] - 2026-12-30
+
 ### Fixed
 
 - **`lastmile.Run` closes the control region's lifecycle table only after the residue, and keeps it while the residue is left** (libs#116). Before, the control region's own scope (for example us-east-1, which is also in `Regions`) closed its empty table before the global scope ran. The residue is removed under the global lease, which lives in that table, and `Run` never creates a table, so in an account where the tool's items were all gone and no other tool had an item in the table, the residue was never removed ("not taken: ... no spore-host-lifecycle table there").
@@ -714,7 +716,8 @@ of this and earlier tags (`update`, `i18n`, `catalog`, `pricing` packages).
 
 ---
 
-[Unreleased]: https://github.com/spore-host/libs/compare/v0.64.0...HEAD
+[Unreleased]: https://github.com/spore-host/libs/compare/v0.65.0...HEAD
+[0.65.0]: https://github.com/spore-host/libs/compare/v0.64.0...v0.65.0
 [0.64.0]: https://github.com/spore-host/libs/compare/v0.63.0...v0.64.0
 [0.63.0]: https://github.com/spore-host/libs/compare/v0.62.0...v0.63.0
 [0.62.0]: https://github.com/spore-host/libs/compare/v0.61.0...v0.62.0
