@@ -79,10 +79,11 @@
 //     it, and this is the only way it goes.
 //
 // Every delete goes through footprint.Execute in footprint.ModeReap, so it
-// passes footprint.Deletable (the tool's tag, a registered name pattern, and
-// the Deleter's live re-check right before it); a name-only legacy match is
-// reported, never deleted. Execute heartbeats the lease before every delete,
-// counts not found as success, and stops at a lease another caller took.
+// passes footprint.Deletable (the tool's tag, no other tool's claim, a
+// registered name pattern, and the Deleter's live re-check right before it);
+// a name-only legacy match is reported, never deleted. Execute heartbeats
+// the lease before every delete, counts not found as success, and stops at a
+// lease another caller took.
 //
 // # Claim only what it can finish
 //

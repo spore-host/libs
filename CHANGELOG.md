@@ -10,7 +10,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`tags.Claims` and `tags.ClaimedByOther`** (libs#87): the tools a resource's tags name as owners. That is the tool `spore-host:managed-by` names, plus each tool one of whose legacy ownership tags it carries: `spawn:managed=true` or `spawn:created-by`, `lagotto:managed`, `calque:managed=true`. `ClaimedByOther(t, tool)` gives the first owner other than `tool`. The rule: a tool never adds its ownership tags to a resource `ClaimedByOther` reports for it, and never rewrites another tool's `spore-host:managed-by`. **`footprint.Deletable` is unchanged for now.** spawn's library stamps its legacy tags on what it creates for other tools (calque's real-run role and profile), and refusing those would leave their owner unable to remove them. Deletion follows once spawn stamps only its own resources.
+- **`tags.Claims` and `tags.ClaimedByOther`** (libs#87): the tools a resource's tags claim it for.
+  - A non-empty `spore-host:managed-by` is the claim. The tool it names claims the resource alone, whatever legacy ownership tags the resource also carries. So spawn's `spawn:managed=true` and `spawn:created-by`, which spawn's library stamped on IAM it created for calque and lagotto, are no claim beside their `spore-host:managed-by`.
+  - With no `spore-host:managed-by`, each tool whose legacy ownership tag the resource carries claims it: `spawn:managed=true` or `spawn:created-by`, `lagotto:managed`, `calque:managed=true`. Two tools' legacy tags are two claims.
+  - `ClaimedByOther(t, tool)` returns the first claimant other than `tool` and the tag behind its claim (`spore-host:managed-by` or the legacy key).
+  - The rule: a tool never adds its ownership tags to a resource `ClaimedByOther` reports for it, never rewrites another tool's `spore-host:managed-by`, and never deletes the resource (see Changed). A back-fill may tag a resource that is `spore-host:managed-by=<tool>`, even beside another tool's legacy tag, and one that carries only the tool's own legacy tags.
+- **`footprint.ClaimedReason(other, key)`**: `Deletable`'s reason for refusing a resource another tool claims, `also claimed by <tool> (<key>)`.
+
+### Changed
+
+- **`footprint.Deletable` refuses a resource another tool claims (`tags.ClaimedByOther`), with a reason that names that tool** (libs#87). Examples: `also claimed by calque (spore-host:managed-by)` and `also claimed by spawn (spawn:managed)`. The check runs on rows with ownership `tagged`, both at the plan and at `Execute`'s live re-check (`changed since the plan: also claimed by …`), so it applies to every teardown and last-mile delete.
+  - Which resources a tool keeps under this check: those whose `spore-host:managed-by` names another tool, and those with no `spore-host:managed-by` that carry another tool's legacy ownership tag. That includes resources that carry the tool's own legacy tag as well: two tools claim them, so neither deletes them.
+  - `Deletable` already refused all of these, because it requires `spore-host:managed-by=<tool>`. So no tool keeps a resource it would have deleted before. What changes is the reason, which used to be `not tagged spore-host:managed-by=<tool>`. That reason remains when no other tool claims the resource.
+  - A tool still deletes its own resources (`spore-host:managed-by=<tool>`) when another tool's legacy tag is on them. calque's real-run roles and profiles, and lagotto's instance profiles from before v0.73, carry spawn's `spawn:managed=true` and `spawn:created-by` from spawn's library. Their owner can still delete them.
 
 ## [0.63.0] - 2026-12-29
 
