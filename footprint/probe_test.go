@@ -136,3 +136,118 @@ func TestFinishable(t *testing.T) {
 		t.Error("no deleter")
 	}
 }
+
+// TestFinishableVouched (libs#121): the vouched answer, ErrNoProbeVouched,
+// is ErrNoProbe to every caller that does not opt in, Finishable among
+// them; FinishableVouched accepts it, and only it, for a step its accept
+// accepts, and says which steps it accepted so.
+func TestFinishableVouched(t *testing.T) {
+	a := res("arn:aws:sqs:us-west-2:1:lagotto-a", "lagotto-a")
+	q := res("arn:aws:sqs:us-west-2:1:lagotto-q", "lagotto-q")
+	b := res("arn:aws:sqs:us-west-2:1:lagotto-b", "lagotto-b")
+	setup := func(answer error) (*footprint.Plan, *footprint.Result, *probing) {
+		t.Helper()
+		d := &probing{fakeDeleter: newDeleter(a, q, b), can: map[string]error{q.ARN: answer}}
+		p, err := footprint.NewPlan(tool, patterns, []footprint.Resource{a, q, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep, _ := footprint.Execute(ctx, p, footprint.ModeReport, d, nil)
+		return p, rep, d
+	}
+	var asked []string
+	acceptAll := func(r footprint.Resource) error {
+		asked = append(asked, r.ARN)
+		return nil
+	}
+
+	if !errors.Is(footprint.ErrNoProbeVouched, footprint.ErrNoProbe) {
+		t.Fatal("ErrNoProbeVouched does not wrap ErrNoProbe")
+	}
+	if errors.Is(footprint.ErrNoProbe, footprint.ErrNoProbeVouched) {
+		t.Fatal("plain ErrNoProbe reads as vouched")
+	}
+
+	// Finishable, and FinishableVouched with no accept: refused, as ErrNoProbe.
+	p, rep, d := setup(footprint.ErrNoProbeVouched)
+	if err := footprint.Finishable(ctx, p, rep, d); !errors.Is(err, footprint.ErrNoProbe) || !strings.Contains(err.Error(), "cannot tell whether it may delete") {
+		t.Errorf("Finishable over a vouched answer = %v, want it refused as ErrNoProbe", err)
+	}
+	if v, err := footprint.FinishableVouched(ctx, p, rep, d, nil); err == nil || v != nil {
+		t.Errorf("FinishableVouched with no accept = %v, %v; want it refused", v, err)
+	}
+
+	// Opted in: accepted, alone or wrapped, and only that step, which accept
+	// was asked about with its planned Resource.
+	for _, answer := range []error{footprint.ErrNoProbeVouched, fmt.Errorf("sqs: %w", footprint.ErrNoProbeVouched)} {
+		asked = nil
+		p, rep, d = setup(answer)
+		v, err := footprint.FinishableVouched(ctx, p, rep, d, acceptAll)
+		if err != nil {
+			t.Errorf("FinishableVouched over %q: %v", answer, err)
+			continue
+		}
+		if fmt.Sprint(v) != "[1]" || p.Steps[1].Resource.ARN != q.ARN {
+			t.Errorf("vouched %v, want [1] (%s)", v, q.ARN)
+		}
+		if fmt.Sprint(asked) != fmt.Sprint([]string{q.ARN}) {
+			t.Errorf("accept asked about %v, want only the vouched step", asked)
+		}
+		if len(d.deletes()) != 0 {
+			t.Error("FinishableVouched deleted")
+		}
+	}
+
+	// accept refuses: the error wraps both its why and the vouched answer.
+	p, rep, d = setup(footprint.ErrNoProbeVouched)
+	whyNot := errors.New("its live tags fail the guard")
+	v, err := footprint.FinishableVouched(ctx, p, rep, d, func(footprint.Resource) error { return whyNot })
+	if err == nil || v != nil || !errors.Is(err, whyNot) || !errors.Is(err, footprint.ErrNoProbeVouched) || !strings.Contains(err.Error(), "its vouch is not accepted") {
+		t.Errorf("accept refused: %v, %v", v, err)
+	}
+
+	// Every other answer is refused as Finishable refuses it, opted in or not.
+	others := []struct {
+		name   string
+		answer error
+		denied bool
+	}{
+		{"plain ErrNoProbe", footprint.ErrNoProbe, false},
+		{"plain ErrNoProbe, wrapped", fmt.Errorf("s3: %w", footprint.ErrNoProbe), false},
+		{"a denial", denied("sqs:DeleteQueue"), true},
+		{"a denial beside the vouch", fmt.Errorf("%w: %w", footprint.ErrNoProbeVouched, permission.ErrDenied), true},
+		{"cannot tell", errors.New("throttled"), false},
+		{"the vouch joined with a cannot tell", errors.Join(footprint.ErrNoProbeVouched, errors.New("throttled")), false},
+		{"the vouch beside a cannot tell", fmt.Errorf("%w; %w", footprint.ErrNoProbeVouched, errors.New("throttled")), false},
+	}
+	for _, c := range others {
+		asked = nil
+		p, rep, d = setup(c.answer)
+		v, err := footprint.FinishableVouched(ctx, p, rep, d, acceptAll)
+		switch {
+		case err == nil || v != nil:
+			t.Errorf("%s: accepted (%v)", c.name, v)
+		case c.denied && (!permission.Denied(err) || !strings.Contains(err.Error(), "may not delete")):
+			t.Errorf("%s: %v, want a denial", c.name, err)
+		case !c.denied && (permission.Denied(err) || !strings.Contains(err.Error(), "cannot tell whether it may delete")):
+			t.Errorf("%s: %v, want cannot tell", c.name, err)
+		}
+		if len(asked) != 0 {
+			t.Errorf("%s: accept was asked about %v", c.name, asked)
+		}
+	}
+
+	// A Deleter that is no Prober cannot vouch.
+	p, rep, _ = setup(nil)
+	if _, err := footprint.FinishableVouched(ctx, p, rep, newDeleter(a, q, b), acceptAll); !errors.Is(err, footprint.ErrNoProbe) {
+		t.Errorf("no Prober = %v", err)
+	}
+	// A step that would not finish is refused before any probe.
+	p, rep, d = setup(footprint.ErrNoProbeVouched)
+	rep.Actions[2].Outcome = footprint.OutcomeFailed
+	if _, err := footprint.FinishableVouched(ctx, p, rep, d, acceptAll); !errors.Is(err, footprint.ErrNotFinishable) {
+		t.Errorf("a failed step = %v", err)
+	}
+}
+
+func denied(what string) error { return fmt.Errorf("%s: %w", what, permission.ErrDenied) }

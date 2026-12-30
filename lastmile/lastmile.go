@@ -102,6 +102,9 @@ type Options struct {
 	// deletes them. Reap mode deletes only with a Deleter that is a
 	// footprint.Prober, which says before anything is claimed whether the
 	// caller may delete each resource; with any other, nothing is claimed.
+	// A delete the Prober cannot probe claims nothing, unless it vouches
+	// for it (footprint.ErrNoProbeVouched) and the claim resumes the tool's
+	// own stale teardown (see the package doc, libs#121).
 	// Without one, plans are made from the Footprint as it stands, and each
 	// would-action says it was not re-checked.
 	Deleter footprint.Deleter
@@ -719,6 +722,10 @@ func (r *runner) resume(ctx context.Context, sc string, it lifecycle.Item) {
 	}
 	if !r.reap {
 		r.would(a)
+		if r.ownStaleTeardown(it) {
+			r.planVouchable(ctx, sc, r.scopeResources(ctx, sc))
+			return
+		}
 		r.plan(ctx, sc, r.scopeResources(ctx, sc))
 		return
 	}
@@ -1108,43 +1115,86 @@ func (r *runner) plan(ctx context.Context, sc string, resources []footprint.Reso
 	r.reportRows(sc, p, out, "")
 }
 
+// planVouchable is plan for a resume of the tool's own stale teardown
+// (ownStaleTeardown), in report mode, which sends no probe (libs#121). A
+// reap of it may delete with no probe a row whose delete the Deleter cannot
+// probe but vouches for (footprint.ErrNoProbeVouched), once the row passes
+// vouchFor. Which rows the Deleter vouches for only its CanDelete says, so
+// each would-delete that passes vouchFor says, in its Detail, that a reap
+// accepts it on such a vouch. With no Deleter, or one that is no
+// footprint.Prober, a reap claims nothing, and the rows say nothing of it.
+func (r *runner) planVouchable(ctx context.Context, sc string, resources []footprint.Resource) {
+	if _, ok := r.o.Deleter.(footprint.Prober); !ok {
+		r.plan(ctx, sc, resources)
+		return
+	}
+	if len(resources) == 0 {
+		r.note("%s: no resources to plan", sc)
+		return
+	}
+	p, out, seen := r.plannedLive(ctx, sc, resources)
+	if out == nil {
+		return
+	}
+	accept := vouchFor(p, seen)
+	r.reportRowsEach(sc, p, out, func(res footprint.Resource) string {
+		if accept(res) != nil {
+			return ""
+		}
+		return "if its delete cannot be probed, a reap that resumes this stale teardown accepts it with no probe when " + vouchedIf
+	})
+}
+
 // planned is the plan of resources and its footprint.Execute in report mode
 // (which calls only Describe), or nil (with a warning) if it could not be
 // made.
 func (r *runner) planned(ctx context.Context, sc string, resources []footprint.Resource) (*footprint.Plan, *footprint.Result) {
+	p, out, _ := r.plannedLive(ctx, sc, resources)
+	return p, out
+}
+
+// plannedLive is planned, and what each Describe of its report-mode run
+// returned: the live state the plan was judged by (vouchFor re-checks it).
+func (r *runner) plannedLive(ctx context.Context, sc string, resources []footprint.Resource) (*footprint.Plan, *footprint.Result, *described) {
 	o := &r.o
+	seen := &described{}
 	p, err := footprint.NewPlan(o.Tool, o.Patterns, resources)
 	if err != nil {
 		r.warn("%s: plan: %v", sc, err)
-		return nil, nil
+		return nil, nil, seen
 	}
 	d, _ := r.deleter()
+	rd := recording{Deleter: d, seen: seen}
 	// ModeReport, always, with no lease: Execute then calls only Describe.
 	out, err := call1(ctx, func() (*footprint.Result, error) {
-		return footprint.Execute(ctx, p, footprint.ModeReport, d, nil)
+		return footprint.Execute(ctx, p, footprint.ModeReport, rd, nil)
 	})
 	if out == nil {
 		r.warn("%s: plan: %v", sc, err)
-		return p, nil
+		return p, nil, seen
 	}
-	return p, out
+	return p, out, seen
 }
 
 // reportRows records a report-mode plan: a would-delete for each step that
 // would delete (with extra appended to its detail), a warning for each that
 // failed, and a note for the rest.
 func (r *runner) reportRows(sc string, p *footprint.Plan, out *footprint.Result, extra string) {
-	_, detail := r.deleter()
-	if extra != "" {
-		if detail != "" {
-			detail += "; "
-		}
-		detail += extra
-	}
+	r.reportRowsEach(sc, p, out, func(footprint.Resource) string { return extra })
+}
+
+// reportRowsEach is reportRows with each would-delete's extra detail from
+// extra, called with the step's planned Resource ("" for none).
+func (r *runner) reportRowsEach(sc string, p *footprint.Plan, out *footprint.Result, extra func(footprint.Resource) string) {
+	_, base := r.deleter()
 	for i, a := range out.Actions {
 		res := p.Steps[i].Resource
 		switch a.Outcome {
 		case footprint.OutcomeWouldDelete:
+			detail := base
+			if x := extra(res); x != "" {
+				detail = joinDetail(detail, x)
+			}
 			r.would(Action{Kind: KindDelete, Scope: sc, Region: res.Region, Target: a.ARN, Type: a.Type, Name: a.Name, Detail: detail})
 		case footprint.OutcomeFailed:
 			r.warn("%s: %s: %s: %v", sc, a.ARN, a.Reason, a.Err)

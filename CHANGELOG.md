@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`footprint.ErrNoProbeVouched` and `footprint.FinishableVouched`** (libs#121, part of): a `footprint.Prober` can now say that a delete cannot be probed, but that its `Delete` never reports a refusal, or a resource its caller cannot reach, as not found. A delete IAM refuses then fails its step instead of reading `gone`. calque's queue Deleter can make that promise since calque#281, which confirms each SQS "does not exist" against `ListQueues`.
+  - `ErrNoProbeVouched` wraps `ErrNoProbe`, so `errors.Is(err, footprint.ErrNoProbe)` still holds for it, and `Finishable`, like every caller that refuses `ErrNoProbe`, refuses it as before.
+  - `FinishableVouched(ctx, plan, report, d, accept)` is `Finishable` except that it accepts the vouched answer, alone or wrapped, for a step when `accept`, called with the step's planned `Resource`, returns nil. It returns the indexes of the steps it accepted that way. Plain `ErrNoProbe`, a denial, any other error, and the vouched answer joined with another error still refuse. An error from `accept` refuses too, and the returned error wraps it and the vouched answer.
+  - `footprint.Live(planned, fresh)` is the resource `Execute`'s live re-check applies `Deletable` to: the planned resource with what `Describe` returned laid over it.
+
+### Changed
+
+- **`lastmile.Run` can resume a stale teardown over a delete the Deleter vouches for** (libs#121, part of). The finish check accepts `footprint.ErrNoProbeVouched` only when it resumes the tool's own stale TEARDOWN lease: not a lock, and not a stale lease on an IDLE item. It accepts it only for a row that passes `footprint.Deletable` both as planned and as the Deleter's `Describe` read it live. A claim that starts a teardown (an idle teardown with `FullVisibility`, or the residue's fence) still refuses it. Once calque's Prober answers `ErrNoProbeVouched` for its queues, calque's last mile can finish an interrupted `calque teardown --mode reap` that left a queue behind.
+  - Each row accepted this way is noted before the claim (`accepted with no probe: ...`). Its did-delete's `Detail` says `deleted with no probe: ...`, and the warning for a failed delete says `with no probe`.
+  - A vouched delete that fails is handled like any other failed delete: the teardown is incomplete, and the lease is suspended, not finished.
+  - Report mode still sends no probe. For a resume of the tool's own stale TEARDOWN lease, with a Deleter that is a `footprint.Prober`, each would-delete's `Detail` says that a reap accepts it with no probe if its delete cannot be probed and the Deleter vouches for it.
+  - A Prober that never returns `ErrNoProbeVouched` sees no change.
+
 ## [0.67.0] - 2026-12-30
 
 ### Added
