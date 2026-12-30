@@ -227,6 +227,18 @@ func TestControlTableKeptWhileResidueIsLeft(t *testing.T) {
 		}
 	})
 
+	t.Run("report mode: the residue cannot be planned, no close reported", func(t *testing.T) {
+		w, d := singleTool(t)
+		twice := func(o *lastmile.Options) { o.Residue = []footprint.Resource{invokeRole(), invokeRole()} }
+		r := lastmile.Run(ctx, w.opts(func(o *lastmile.Options) { o.Deleter = d }, twice))
+		if got := seq(r.WouldDo, lastmile.KindCloseTable); len(got) != 0 {
+			t.Errorf("would %v", got)
+		}
+		if !has(r.Notes, kept) || !has(r.Notes, "its plan could not be made") {
+			t.Errorf("notes %v", r.Notes)
+		}
+	})
+
 	t.Run("an item of the tool left in another region: kept", func(t *testing.T) {
 		w, d := singleTool(t)
 		if err := w.backend.MarkActive(ctx, tool, west); err != nil {

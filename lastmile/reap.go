@@ -634,6 +634,13 @@ func (r *runner) residueReap(ctx context.Context, all []string) string {
 		return ""
 	}
 	r.endLease(sc, lease.Finish, "finished: the residue is not all removed; the next run tries again")
+	return notAllRemoved(res, err)
+}
+
+// notAllRemoved says why a residue reap that did not complete left some of
+// the residue: the steps res leaves, or else err, or else that it stopped
+// short.
+func notAllRemoved(res *footprint.Result, err error) string {
 	if res != nil {
 		if left := residueLeftBy(res); left != "" {
 			return left
