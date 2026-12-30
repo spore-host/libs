@@ -83,7 +83,10 @@ type Options struct {
 	// Account is the AWS account the caller's credentials are in.
 	Account string
 	// Regions are every region the tool may have resources or lifecycle items
-	// in. The residue check reads the tool's item in each of them.
+	// in. The residue check reads the tool's item in each of them. With
+	// AccountWideLease, the global scope plans every region's rows whether or
+	// not it is listed here, and Regions decides only which regions' items
+	// are read and which tables are checked.
 	Regions []string
 
 	// Lifecycle reads the lease table. Set its ControlRegion, or the global
@@ -116,6 +119,17 @@ type Options struct {
 	// never resumes, claims or plans a teardown of them, and does not judge
 	// them idle.
 	NoTeardown []string
+	// AccountWideLease says the tool's teardown lease is account-wide: the
+	// global scope's lease is the only one it takes, and it covers every row
+	// of the Footprint, in every region, not only the global ones (calque's,
+	// libs#119). The global scope's plan (a resume's or an idle teardown's,
+	// in either mode) is then the whole footprint, and no region's scope
+	// resumes, plans or judges idle a teardown of its own, so no row is
+	// planned twice: a region's item of the tool is still read (the residue
+	// check needs it), and otherwise left alone. Every table is judged as
+	// without it. It needs the lifecycle Client's ControlRegion; without one
+	// there is no global scope, and Run tears nothing down, with a warning.
+	AccountWideLease bool
 
 	// FullVisibility says that Activity reads every one of the tool's
 	// activity signals, so Run may judge the tool idle itself. Set it only
@@ -123,7 +137,9 @@ type Options struct {
 	FullVisibility bool
 	// Activity reports whether any of the tool's activity signals in scope
 	// (a region or lifecycle.ScopeGlobal) is live. An error counts as
-	// active. Required when FullVisibility is set.
+	// active. Required when FullVisibility is set. With AccountWideLease it
+	// is called for lifecycle.ScopeGlobal only, and must read the tool's
+	// activity in every region.
 	Activity func(ctx context.Context, scope string) (bool, error)
 
 	// Mode is ModeReport if empty.
@@ -573,8 +589,12 @@ func (r *runner) scopes() []string {
 	}
 	if len(r.o.Residue) > 0 {
 		r.warn("residue not judged: the lifecycle Client has no ControlRegion, so the global scope cannot be read")
-	} else {
+	} else if !r.o.AccountWideLease {
 		r.note("global scope skipped: the lifecycle Client has no ControlRegion")
+	}
+	if r.o.AccountWideLease {
+		r.warn("%s's account-wide lease not checked (AccountWideLease): the lifecycle Client has no ControlRegion, "+
+			"so the global scope that holds it cannot be read, and no region's scope tears anything down", r.o.Tool)
 	}
 	return out
 }
@@ -611,6 +631,20 @@ func (r *runner) noTeardown(sc string) bool {
 	return false
 }
 
+// notHere says why Run tears nothing down in sc itself, or is "" when it
+// may: the tool tears sc down itself (NoTeardown), or sc is a region whose
+// rows the tool's account-wide lease covers (AccountWideLease), so that only
+// the global scope plans them.
+func (r *runner) notHere(sc string) string {
+	switch {
+	case r.noTeardown(sc):
+		return fmt.Sprintf("%s tears this scope down itself (NoTeardown)", r.o.Tool)
+	case r.o.AccountWideLease && sc != lifecycle.ScopeGlobal:
+		return fmt.Sprintf("%s's teardown lease is account-wide: the global scope plans this region's rows (AccountWideLease)", r.o.Tool)
+	}
+	return ""
+}
+
 // scope checks one scope.
 func (r *runner) scope(ctx context.Context, sc string, all []string) {
 	o := &r.o
@@ -620,28 +654,29 @@ func (r *runner) scope(ctx context.Context, sc string, all []string) {
 	// backstop's short exclusion for its own maintenance, not a teardown: a
 	// live one is left alone, and a stale one is nothing to resume.
 	lock := ok && it.Lease != nil && it.Lease.Kind != ""
+	notHere := r.notHere(sc)
 	switch {
 	case err != nil:
 		r.warn("read %s: %v", key, err)
 	case lock && !o.Lifecycle.LeaseStale(it):
 		r.note("%s: locked by %s for its maintenance (heartbeat %s), not a teardown; left alone", key, it.Lease.Owner, it.Lease.Heartbeat.Format(time.RFC3339))
-	case lock && r.noTeardown(sc):
-		r.note("%s: a lock by %s went stale (heartbeat %s), not a teardown: nothing to resume; %s tears this scope down itself (NoTeardown)",
-			key, it.Lease.Owner, it.Lease.Heartbeat.Format(time.RFC3339), o.Tool)
+	case lock && notHere != "":
+		r.note("%s: a lock by %s went stale (heartbeat %s), not a teardown: nothing to resume; %s",
+			key, it.Lease.Owner, it.Lease.Heartbeat.Format(time.RFC3339), notHere)
 	case lock && !o.FullVisibility:
 		r.note("%s: a lock by %s went stale (heartbeat %s), not a teardown: nothing to resume; idle check skipped: "+
 			"%s has a backstop or cannot read every activity signal (FullVisibility is false)", key, it.Lease.Owner, it.Lease.Heartbeat.Format(time.RFC3339), o.Tool)
 	case lock:
 		r.note("%s: a lock by %s went stale (heartbeat %s), not a teardown: nothing to resume", key, it.Lease.Owner, it.Lease.Heartbeat.Format(time.RFC3339))
 		r.idle(ctx, sc, it, ok)
-	case ok && it.Lease != nil && o.Lifecycle.LeaseStale(it) && r.noTeardown(sc):
-		r.note("%s: %s; left alone: %s tears this scope down itself (NoTeardown)", key, staleDetail(it.Lease), o.Tool)
+	case ok && it.Lease != nil && o.Lifecycle.LeaseStale(it) && notHere != "":
+		r.note("%s: %s; left alone: %s", key, staleDetail(it.Lease), notHere)
 	case ok && it.Lease != nil && o.Lifecycle.LeaseStale(it):
 		r.resume(ctx, sc, it)
 	case ok && it.Lease != nil:
 		r.note("%s: teardown in progress by %s (heartbeat %s); left alone", key, it.Lease.Owner, it.Lease.Heartbeat.Format(time.RFC3339))
-	case r.noTeardown(sc):
-		r.note("%s: idle check skipped: %s tears this scope down itself (NoTeardown)", key, o.Tool)
+	case notHere != "":
+		r.note("%s: idle check skipped: %s", key, notHere)
 	case !o.FullVisibility:
 		r.note("%s: idle check skipped: %s has a backstop or cannot read every activity signal (FullVisibility is false)", key, o.Tool)
 	default:
@@ -875,8 +910,8 @@ func residueLeftBy(out *footprint.Result) string {
 	return strings.Join(left, ", ")
 }
 
-// scopeResources returns the footprint's resources in scope, loading the
-// footprint the first time.
+// scopeResources returns the footprint's resources a teardown in scope
+// plans (plans), loading the footprint the first time.
 func (r *runner) scopeResources(ctx context.Context, sc string) []footprint.Resource {
 	if !r.footprintDone {
 		r.footprintDone = true
@@ -885,15 +920,26 @@ func (r *runner) scopeResources(ctx context.Context, sc string) []footprint.Reso
 	if r.footprint == nil {
 		return nil
 	}
-	// A footprint resource's Region is its region, or "global" for IAM and
-	// other account-wide resources: the same values as the scopes.
 	var out []footprint.Resource
 	for _, res := range r.footprint.Resources {
-		if res.Region == sc {
+		if r.plans(sc, res) {
 			out = append(out, res)
 		}
 	}
 	return out
+}
+
+// plans reports whether a teardown in sc plans res. A footprint resource's
+// Region is its region, or "global" for IAM and other account-wide
+// resources: the same values as the scopes, and each scope plans its own.
+// With AccountWideLease the global scope plans every resource, whatever its
+// region, and a region's scope none (libs#119): one plan, under the one
+// lease that covers them all.
+func (r *runner) plans(sc string, res footprint.Resource) bool {
+	if r.o.AccountWideLease {
+		return sc == lifecycle.ScopeGlobal
+	}
+	return res.Region == sc
 }
 
 // loadFootprint calls the tool's Footprint, and returns its report if it is
