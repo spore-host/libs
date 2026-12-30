@@ -50,9 +50,10 @@
 // grace it calls Claim, re-reads its activity signals, and either calls
 // Lease.Release (activity appeared) or deletes the footprint, calling
 // Lease.Step before each delete and Lease.Finish at the end, then
-// CloseTableIfEmpty. A lease whose heartbeat is 20 min old is stale: any
-// creator or backstop may take it over, and its holder's next Step fails with
-// ErrLeaseLost.
+// CloseTableIfEmpty (in the control region, not while residue that a last
+// mile removes under the global lease is left: see CloseTableIfEmpty). A
+// lease whose heartbeat is 20 min old is stale: any creator or backstop may
+// take it over, and its holder's next Step fails with ErrLeaseLost.
 //
 // A caller that may lack the rights to carry a teardown to its end (a CLI's
 // last mile, on the user's credentials) checks them first, writing nothing:

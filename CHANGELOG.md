@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`lastmile.Run` closes the control region's lifecycle table only after the residue, and keeps it while the residue is left** (libs#116). Before, the control region's own scope (for example us-east-1, which is also in `Regions`) closed its empty table before the global scope ran. The residue is removed under the global lease, which lives in that table, and `Run` never creates a table, so in an account where the tool's items were all gone and no other tool had an item in the table, the residue was never removed ("not taken: ... no spore-host-lifecycle table there").
+  - With a global scope (a lifecycle Client with a `ControlRegion`), the control region's table is judged once, in the global scope, after the residue. A reap removes the residue under the global lease, then closes the table. The close is reported (`Result.WouldDo`) and done (`Result.Did`) with `Scope: "global"` where it used to say the control region. Every other region's table is judged in its own scope, as before. Without a `ControlRegion`, every table is judged in its own scope, as before.
+  - A run that stops before the global scope (the budget, a cancel), or one in which the global scope is not due, leaves the control region's table for a later run.
+  - When `Options.Residue` is set, the empty control region's table is kept, with a note (`spore-host-lifecycle in us-east-1 kept: <tool>'s residue is left (...)`), while the residue step leaves any of it. That covers an item of the tool that remains or cannot be read, a residue plan that could not be made, and a step that was not removed (not taken, in use, failed). Report mode decides the same way at the same point, and counts what a reap would delete as removed. A tool with no `Residue` (lagotto and calque today) sees only the change of scope.
+- **`lifecycle.Client.CloseTableIfEmpty`'s documentation now states the contract for the control region's table** (libs#116). The table holds the global lease that a last mile removes residue under, and the last mile never creates a table. A caller that closes it while such residue is left strands that residue, so a caller that knows of residue there removes it first, or leaves the table in place.
+
 ## [0.64.0] - 2026-12-29
 
 ### Added

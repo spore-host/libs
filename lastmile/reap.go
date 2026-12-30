@@ -572,21 +572,22 @@ func firstWord(s string) string {
 // lease every scope's item is read again; any one back means the residue is
 // needed again. In every case the global item it made is finished,
 // restoring the absence it judged, and a residue delete that did not
-// complete is tried again by the next run.
-func (r *runner) residueReap(ctx context.Context, all []string) {
+// complete is tried again by the next run. It says why any of the residue is
+// left ("" for none), which keeps the control region's table (table).
+func (r *runner) residueReap(ctx context.Context, all []string) string {
 	o := &r.o
 	sc := lifecycle.ScopeGlobal
 	p, report := r.planned(ctx, sc, o.Residue)
 	if p == nil || report == nil {
-		return
+		return "its plan could not be made"
 	}
 	if report.Count(footprint.OutcomeWouldDelete) == 0 {
 		r.reportRows(sc, p, report, "")
-		return
+		return residueLeftBy(report)
 	}
 	if why := r.finishable(ctx, sc, p, report, false); why != "" {
 		r.notTaken(Action{}, sc, p, report, why)
-		return
+		return "not taken: " + why
 	}
 	key := lifecycle.ItemKey(o.Tool, sc)
 	fence, err := call1(ctx, func() (lifecycle.Item, error) {
@@ -594,11 +595,11 @@ func (r *runner) residueReap(ctx context.Context, all []string) {
 	})
 	if errors.Is(err, lifecycle.ErrChanged) || errors.Is(err, lifecycle.ErrInUse) {
 		r.note("residue kept: %s appeared while it was judged", key)
-		return
+		return key + " appeared while it was judged"
 	}
 	if err != nil {
 		r.warn("residue: record %s idle to take its lease: %v", key, err)
-		return
+		return "the global lease was not taken: " + err.Error()
 	}
 	lease, settled := r.claim(ctx, sc, 0, lifecycle.ExpectOf(fence, true), byFinish)
 	if lease == nil {
@@ -607,14 +608,14 @@ func (r *runner) residueReap(ctx context.Context, all []string) {
 		} else {
 			r.warn("residue: %s, recorded IDLE to fence the residue, may be left: the next run judges the residue only once it is gone", key)
 		}
-		return
+		return "the global lease was not claimed"
 	}
 	lctx, cancel := r.underLease(ctx)
-	again := r.noResidueItems(lctx, regionsOf(all), "residue needed again")
+	again := r.itemLeft(lctx, regionsOf(all), "residue needed again")
 	cancel()
-	if !again {
+	if again != "" {
 		r.endLease(sc, lease.Finish, "finished: the residue is needed again; the global item made to fence it is removed")
-		return
+		return "needed again: " + again
 	}
 	var res *footprint.Result
 	d, _ := r.deleter()
@@ -627,11 +628,21 @@ func (r *runner) residueReap(ctx context.Context, all []string) {
 	switch {
 	case errors.Is(err, lifecycle.ErrLeaseLost):
 		r.note("%s: the lease was taken over (%v); stopped, and left to its new holder", sc, err)
+		return "the global lease was taken over"
 	case complete(p, res) && err == nil:
 		r.endLease(sc, lease.Finish, "finished: the residue is removed")
-	default:
-		r.endLease(sc, lease.Finish, "finished: the residue is not all removed; the next run tries again")
+		return ""
 	}
+	r.endLease(sc, lease.Finish, "finished: the residue is not all removed; the next run tries again")
+	if res != nil {
+		if left := residueLeftBy(res); left != "" {
+			return left
+		}
+	}
+	if err != nil {
+		return "not all removed: " + err.Error()
+	}
+	return "not all removed"
 }
 
 // removeFence removes the global item the residue recorded IDLE to fence
