@@ -833,6 +833,24 @@ func TestReapResidue(t *testing.T) {
 			t.Errorf("notes %v", r.Notes)
 		}
 	})
+	t.Run("another tool claims it at the re-check: not deleted, that tool named", func(t *testing.T) {
+		w, d := setup(t)
+		for i, x := range w.report.Resources {
+			if x.ARN == invokeRole().ARN {
+				live := tags.For(tags.ToolSpawn, lifecycle.ScopeGlobal, t0, "")
+				delete(live, tags.ManagedBy)
+				live["lagotto:managed"], live["spawn:managed"] = "cli", "true"
+				w.report.Resources[i].Tags = live
+			}
+		}
+		r := lastmile.Run(ctx, w.opts(residue(d)))
+		if len(d.deletes()) != 0 {
+			t.Errorf("deleted %v", d.deletes())
+		}
+		if !has(r.Notes, "changed since the plan: also claimed by spawn (spawn:managed)") {
+			t.Errorf("notes %v", r.Notes)
+		}
+	})
 }
 
 // --- tables ------------------------------------------------------------------

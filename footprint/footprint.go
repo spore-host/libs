@@ -13,12 +13,13 @@
 // changed hands, or a lease that was lost, stops the deletion.
 //
 // The guard is deliberately narrow. A resource is deletable only if it is
-// tagged managed-by=<tool>, its name matches one of the tool's patterns, it
-// is not part of the tool's service machinery or marked permanent, it is not
-// user data, it is not in use (class active), and no CloudFormation stack
-// owns it (a stack the tool found gone or failed releases it:
-// StackReleased). Resources matched by name alone (ownership legacy-name)
-// are reported, never deleted.
+// tagged managed-by=<tool>, no other tool claims it (tags.ClaimedByOther;
+// where two tools claim one resource, neither deletes it), its name matches
+// one of the tool's patterns, it is not part of the tool's service machinery
+// or marked permanent, it is not user data, it is not in use (class active),
+// and no CloudFormation stack owns it (a stack the tool found gone or failed
+// releases it: StackReleased). Resources matched by name alone (ownership
+// legacy-name) are reported, never deleted.
 //
 // A Deleter's own re-check can refuse a resource too (Refuse): Execute
 // records that step refused, with the Deleter's reason, and not failed.

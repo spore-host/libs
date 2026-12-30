@@ -107,10 +107,23 @@ func StackReason(stack string) string {
 	return "owned by CloudFormation stack " + stack + "; delete or update the stack"
 }
 
+// ClaimedReason is Deletable's reason for refusing a resource that the tool
+// other also claims, by the tag key (tags.ClaimedByOther).
+func ClaimedReason(other tags.Tool, key string) string {
+	return "also claimed by " + string(other) + " (" + key + ")"
+}
+
 // Deletable is the delete guard. It reports true only if every one of these
 // holds, and otherwise the first that fails, as the reason:
 //
 //   - its ownership is tagged (a legacy-name match is never deleted);
+//   - no other tool claims it (tags.ClaimedByOther): its
+//     spore-host:managed-by names no other tool and, when it has none, it
+//     carries no other tool's legacy ownership tag. Where two tools claim
+//     one resource, neither deletes it (ClaimedReason, which names the
+//     other tool). spore-host:managed-by=<tool> is the claim, so another
+//     tool's legacy tag beside it (spawn's spawn:managed=true on calque's
+//     real-run role) does not stop the tool;
 //   - it is tagged spore-host:managed-by=<tool>;
 //   - it is not part of the tool's service machinery (role=service);
 //   - it is not tagged spore-host:permanent=true, and is not the account's
@@ -143,6 +156,11 @@ func judge(r Resource, tool tags.Tool, patterns []NamePattern) (ok bool, why str
 		return false, "no tool given", false
 	case r.Ownership != OwnershipTagged:
 		return false, fmt.Sprintf("ownership is %q: only resources tagged %s=%s are deleted; name matches are reported only", r.Ownership, tags.ManagedBy, tool), false
+	}
+	if other, key, claimed := tags.ClaimedByOther(r.Tags, tool); claimed {
+		return false, ClaimedReason(other, key), false
+	}
+	switch {
 	case !tags.IsManagedBy(r.Tags, tool):
 		return false, fmt.Sprintf("not tagged %s=%s", tags.ManagedBy, tool), false
 	case tags.IsService(r.Tags):

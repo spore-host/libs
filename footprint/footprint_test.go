@@ -73,8 +73,13 @@ func TestDeletableTruthTable(t *testing.T) {
 		{"foreign ownership", with(func(r *footprint.Resource) { r.Ownership = footprint.OwnershipForeign }), tool, "foreign"},
 		{"no ownership", with(func(r *footprint.Resource) { r.Ownership = "" }), tool, "ownership"},
 		{"untagged", with(func(r *footprint.Resource) { r.Tags = nil }), tool, "not tagged"},
-		{"another tool's", with(func(r *footprint.Resource) { r.Tags[tags.ManagedBy] = string(tags.ToolSpawn) }), tool, "not tagged"},
-		{"wrong tool asking", base, tags.ToolSpawn, "not tagged"},
+		{"own legacy tag only", with(func(r *footprint.Resource) {
+			r.Tags = map[string]string{"lagotto:managed": "cli"}
+		}), tool, "not tagged spore-host:managed-by=lagotto"},
+		// Another tool's claim names that tool (TestDeletableClaims).
+		{"another tool's", with(func(r *footprint.Resource) { r.Tags[tags.ManagedBy] = string(tags.ToolSpawn) }), tool,
+			"also claimed by spawn (spore-host:managed-by)"},
+		{"wrong tool asking", base, tags.ToolSpawn, "also claimed by lagotto (spore-host:managed-by)"},
 		{"no tool asking", base, "", "no tool"},
 		{"service", with(func(r *footprint.Resource) { r.Tags[tags.Role] = tags.RoleService }), tool, "service"},
 		{"permanent tag", with(func(r *footprint.Resource) { r.Tags[tags.Permanent] = tags.PermanentTrue }), tool, "permanent"},
@@ -141,6 +146,97 @@ func TestDeletableTruthTable(t *testing.T) {
 	owned := with(func(r *footprint.Resource) { r.Tags[footprint.StackNameTag] = "lagotto" })
 	if ok, _ := footprint.Deletable(owned, tool, patterns); ok || owned.Class != footprint.ClassResidue {
 		t.Errorf("stack-owned: deletable %v, class %s", ok, owned.Class)
+	}
+}
+
+// TestDeletableClaims: a resource another tool claims is refused, with that
+// tool and its tag named, and where two tools claim one resource neither may
+// delete it (libs#87). spore-host:managed-by is the claim: another tool's
+// legacy tag beside it is none, so calque deletes its own real-run role even
+// though spawn's library stamped spawn's legacy pair on it.
+func TestDeletableClaims(t *testing.T) {
+	const (
+		spawn   = tags.ToolSpawn
+		calque  = tags.ToolCalque
+		lagotto = tags.ToolLagotto
+	)
+	spawnPair := map[string]string{"spawn:managed": "true", "spawn:created-by": "spawn"}
+	set := func(ms ...map[string]string) map[string]string {
+		out := map[string]string{tags.Created: tags.FormatCreated(now), tags.Schema: tags.SchemaVersion}
+		for _, m := range ms {
+			for k, v := range m {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	role := func(t map[string]string) footprint.Resource {
+		return footprint.Resource{
+			ARN: "arn:aws:iam::1:role/calque-real-run-0a1b", Type: "AWS::IAM::Role", Region: "global",
+			Name: "calque-real-run-0a1b", Ownership: footprint.OwnershipTagged, Class: footprint.ClassLitter, Tags: t,
+		}
+	}
+	anyTool := []footprint.NamePattern{footprint.MustPattern("AWS::IAM::Role", `[a-z]+-real-run-[0-9a-f]+`)}
+
+	calqueViaSpawn := set(spawnPair, map[string]string{tags.ManagedBy: "calque", "calque:managed": "true"})
+	lagottoOwn := set(map[string]string{tags.ManagedBy: "lagotto", "lagotto:managed": "instance-profile"})
+	lagotto341 := set(spawnPair, lagottoOwn)
+	twoLegacy := set(spawnPair, map[string]string{"calque:managed": "true"})
+	spawnWithCalqueLegacy := set(map[string]string{tags.ManagedBy: "spawn", "calque:managed": "true"})
+
+	for _, c := range []struct {
+		name string
+		tags map[string]string
+		tool tags.Tool
+		want string // "" for deletable, else the exact reason
+	}{
+		// managed-by=calque and spawn's legacy pair: calque's only.
+		{"calque via spawn's library, for calque", calqueViaSpawn, calque, ""},
+		{"calque via spawn's library, for spawn", calqueViaSpawn, spawn, "also claimed by calque (spore-host:managed-by)"},
+		{"calque via spawn's library, for lagotto", calqueViaSpawn, lagotto, "also claimed by calque (spore-host:managed-by)"},
+
+		// managed-by=lagotto and lagotto:managed: lagotto's.
+		{"lagotto's own, for lagotto", lagottoOwn, lagotto, ""},
+		{"lagotto's own, for spawn", lagottoOwn, spawn, "also claimed by lagotto (spore-host:managed-by)"},
+		{"lagotto's own, for calque", lagottoOwn, calque, "also claimed by lagotto (spore-host:managed-by)"},
+		{"lagotto#341, for lagotto", lagotto341, lagotto, ""},
+		{"lagotto#341, for spawn", lagotto341, spawn, "also claimed by lagotto (spore-host:managed-by)"},
+
+		// No managed-by, spawn's and calque's legacy tags: two claimants,
+		// refused for both, each naming the other.
+		{"two legacy claims, for spawn", twoLegacy, spawn, "also claimed by calque (calque:managed)"},
+		{"two legacy claims, for calque", twoLegacy, calque, "also claimed by spawn (spawn:managed)"},
+		{"two legacy claims, for lagotto", twoLegacy, lagotto, "also claimed by calque (calque:managed)"},
+
+		// managed-by=spawn and calque:managed=true: managed-by wins.
+		{"spawn's managed-by, calque's legacy, for spawn", spawnWithCalqueLegacy, spawn, ""},
+		{"spawn's managed-by, calque's legacy, for calque", spawnWithCalqueLegacy, calque, "also claimed by spawn (spore-host:managed-by)"},
+
+		// Its own legacy tags alone are no managed-by: refused, but no
+		// other tool claims it.
+		{"spawn's legacy pair alone, for spawn", set(spawnPair), spawn, "not tagged spore-host:managed-by=spawn"},
+		{"spawn's legacy pair alone, for calque", set(spawnPair), calque, "also claimed by spawn (spawn:managed)"},
+		{"spawn:created-by alone, for calque", set(map[string]string{"spawn:created-by": "spawn"}), calque, "also claimed by spawn (spawn:created-by)"},
+		{"the shared table, for spawn", set(map[string]string{tags.ManagedBy: string(tags.ToolShared)}), spawn,
+			"also claimed by spore-host (spore-host:managed-by)"},
+	} {
+		ok, why := footprint.Deletable(role(c.tags), c.tool, anyTool)
+		if ok != (c.want == "") || why != c.want {
+			t.Errorf("%s: Deletable = %v, %q; want %v, %q", c.name, ok, why, c.want == "", c.want)
+		}
+	}
+
+	// The claim is judged after ownership (a name-only match says so first)
+	// and before every rule that follows it.
+	claimed := role(twoLegacy)
+	claimed.Ownership = footprint.OwnershipLegacyName
+	if _, why := footprint.Deletable(claimed, spawn, anyTool); !strings.Contains(why, `ownership is "legacy-name"`) {
+		t.Errorf("legacy-name and claimed: %q", why)
+	}
+	claimed = role(set(calqueViaSpawn, map[string]string{tags.Permanent: tags.PermanentTrue}))
+	claimed.Class = footprint.ClassUserData
+	if _, why := footprint.Deletable(claimed, spawn, anyTool); why != footprint.ClaimedReason(calque, tags.ManagedBy) {
+		t.Errorf("claimed, permanent and user data: %q", why)
 	}
 }
 
@@ -494,6 +590,74 @@ func TestExecuteRefusesWhatChangedSinceThePlan(t *testing.T) {
 				t.Errorf("deleted %v", got)
 			}
 		})
+	}
+}
+
+// TestExecuteRefusesWhatAnotherToolClaims: the live re-check refuses a row
+// that another tool came to claim between the plan and the delete, and says
+// which tool; a row planned as claimed is kept. Another tool's legacy tag
+// beside the row's own managed-by is no claim, so that row is deleted.
+func TestExecuteRefusesWhatAnotherToolClaims(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		change func(t map[string]string)
+		want   footprint.Outcome
+		reason string
+	}{
+		{"retagged for calque", func(t map[string]string) { t[tags.ManagedBy] = string(tags.ToolCalque) },
+			footprint.OutcomeRefused, "changed since the plan: also claimed by calque (spore-host:managed-by)"},
+		{"managed-by gone, its own and spawn's legacy tags", func(t map[string]string) {
+			delete(t, tags.ManagedBy)
+			t["lagotto:managed"], t["spawn:managed"] = "cli", "true"
+		}, footprint.OutcomeRefused, "changed since the plan: also claimed by spawn (spawn:managed)"},
+		{"gained spawn's legacy pair beside its managed-by", func(t map[string]string) {
+			t["spawn:managed"], t["spawn:created-by"] = "true", "spawn"
+		}, footprint.OutcomeDeleted, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rs := []footprint.Resource{res("dep", "lagotto-dep"), res("x", "lagotto-x", "dep"), res("other", "lagotto-other")}
+			p := plan(t, rs...)
+			d := newDeleter(rs...)
+			live := d.live["x"]
+			live.Tags = managed()
+			c.change(live.Tags)
+			d.live["x"] = live
+			l, _, _ := claim(t)
+			r, err := footprint.Execute(ctx, p, footprint.ModeReap, d, l)
+			if err != nil {
+				t.Fatalf("a refusal is not an error: %v", err)
+			}
+			var got footprint.Action
+			for _, a := range r.Actions {
+				if a.ARN == "x" {
+					got = a
+				}
+			}
+			if got.Outcome != c.want || got.Reason != c.reason {
+				t.Errorf("x: %s %q, want %s %q", got.Outcome, got.Reason, c.want, c.reason)
+			}
+			wantDeleted := []string{"x", "dep", "other"}
+			if c.want != footprint.OutcomeDeleted {
+				wantDeleted = []string{"other"} // x kept, and dep, which x depends on, skipped
+			}
+			if got := d.deletes(); !reflect.DeepEqual(got, wantDeleted) {
+				t.Errorf("deleted %v, want %v", got, wantDeleted)
+			}
+		})
+	}
+
+	// Planned with another tool's claim: kept as planned, never read again.
+	claimed := res("y", "lagotto-y")
+	claimed.Tags["calque:managed"] = "true"
+	delete(claimed.Tags, tags.ManagedBy)
+	d := newDeleter(claimed)
+	l, _, _ := claim(t)
+	r, err := footprint.Execute(ctx, plan(t, claimed), footprint.ModeReap, d, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a := r.Actions[0]; a.Outcome != footprint.OutcomeKept || a.Reason != "also claimed by calque (calque:managed)" || len(d.calls) != 0 {
+		t.Errorf("planned claimed: %s %q, calls %v", a.Outcome, a.Reason, d.calls)
 	}
 }
 

@@ -253,8 +253,9 @@ const (
 	OutcomeGone Outcome = "gone"
 	// OutcomeKept: Deletable refused it as planned, by a rule that holds
 	// whether or not anything uses it: it is not the tool's to delete (its
-	// ownership, tags or name), or it is the tool's service, permanent, user
-	// data, or owned by a CloudFormation stack. Teardown leaves it for good.
+	// ownership, tags or name, or another tool claims it too), or it is the
+	// tool's service, permanent, user data, or owned by a CloudFormation
+	// stack. Teardown leaves it for good.
 	OutcomeKept Outcome = "kept"
 	// OutcomeRefused: left for now, for its state: it is in use (class
 	// active, as planned or at the re-check); or Deletable refused it on its
