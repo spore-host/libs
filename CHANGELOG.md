@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.64.0] - 2026-12-29
+
 ### Added
 
 - **`tags.Claims` and `tags.ClaimedByOther`** (libs#87): the tools a resource's tags claim it for.
@@ -704,7 +706,8 @@ of this and earlier tags (`update`, `i18n`, `catalog`, `pricing` packages).
 
 ---
 
-[Unreleased]: https://github.com/spore-host/libs/compare/v0.63.0...HEAD
+[Unreleased]: https://github.com/spore-host/libs/compare/v0.64.0...HEAD
+[0.64.0]: https://github.com/spore-host/libs/compare/v0.63.0...v0.64.0
 [0.63.0]: https://github.com/spore-host/libs/compare/v0.62.0...v0.63.0
 [0.62.0]: https://github.com/spore-host/libs/compare/v0.61.0...v0.62.0
 [0.61.0]: https://github.com/spore-host/libs/compare/v0.60.0...v0.61.0
