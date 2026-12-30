@@ -123,12 +123,44 @@
 //     footprint.Prober, says the caller may delete each one that would
 //     delete (footprint.Finishable). A delete it cannot probe
 //     (footprint.ErrNoProbe: an SQS queue's, which has no dry run and no
-//     conditional delete) is one it cannot tell, and claims nothing, for a
-//     resume of a stale lease of the tool's own too (libs#119).
+//     conditional delete) is one it cannot tell, and claims nothing
+//     (libs#119), unless the Deleter vouches for it when the claim resumes
+//     the tool's own stale teardown (below, libs#121).
 //   - The caller may make every lifecycle write the teardown makes on the
 //     item: the claim, the heartbeats, Suspend or Release, and Finish
 //     (lifecycle.Client.ProbeTeardown). Closing a table is checked the same
 //     way (lifecycle.Client.ProbeClose).
+//
+// A Deleter may vouch for a delete it cannot probe
+// (footprint.ErrNoProbeVouched, libs#121): its Delete never reports a
+// refusal, or a resource its caller cannot reach, as not found, so a delete
+// IAM refuses fails its step instead of reading gone, and the teardown does
+// not count as complete. (calque's queue Deleter can vouch since calque#281,
+// which confirms each "does not exist" against ListQueues.) The finish check
+// accepts that answer (footprint.FinishableVouched) only when all of these
+// hold:
+//
+//   - The claim resumes the tool's own stale teardown: the tool's item,
+//     TEARDOWN, under a dead holder's teardown claim (not a lock). A claim
+//     that starts a teardown (an idle teardown with FullVisibility, the
+//     residue's fence) never does, and nor does a stale lease on an IDLE
+//     item.
+//   - The row passes footprint.Deletable both as planned (the footprint's
+//     row and its tags) and as read live (the Deleter's Describe in the
+//     plan's report-mode run, overlaid as Execute's re-check overlays it:
+//     footprint.Live).
+//   - The vouch is the only answer: plain ErrNoProbe, a denial, any other
+//     error, and the vouch joined with another answer still claim nothing.
+//
+// Each row accepted so is noted before the claim ("accepted with no probe:
+// ..."), and its delete says so in its Detail ("deleted with no probe: ...")
+// or, if it fails, in its warning. A delete that fails then is like any
+// other: the teardown does not complete, and the lease is suspended, not
+// finished. Report mode sends no probe, so it cannot tell which rows the
+// Deleter vouches for; for a resume of the tool's own stale TEARDOWN lease
+// with a Deleter that is a footprint.Prober, each would-delete that passes
+// both guards says, in its Detail, that a reap accepts it with no probe if
+// its delete cannot be probed and the Deleter vouches for it.
 //
 // The checks are permission probes (package permission): each call the
 // teardown would make, sent in a form that cannot change anything once IAM
@@ -283,7 +315,9 @@
 //     still read for the residue check.
 //   - Every rule above holds for the one plan as a whole. A footprint with
 //     warnings claims nothing; one row in use anywhere, refused, failed, or
-//     whose delete cannot be probed, claims nothing; Execute heartbeats and
+//     whose delete cannot be probed (unless the Deleter vouches for it and
+//     the claim resumes the tool's own stale TEARDOWN lease: libs#121),
+//     claims nothing; Execute heartbeats and
 //     fences the lease before each delete; the budget bounds it all; and
 //     with FullVisibility, Activity's global scope must read every region.
 //   - The tables are judged as without it: each region's in its own scope,
@@ -319,7 +353,10 @@
 //   - Footprint: the function behind `<tool> footprint -o json`, and its
 //     Deleter and Patterns. Report mode calls only Deleter.Describe; reap
 //     mode needs a Deleter that is also a footprint.Prober, or it claims
-//     nothing.
+//     nothing. A Prober answers footprint.ErrNoProbeVouched only for a
+//     delete it cannot probe that never reports a refusal as not found
+//     (calque's queues); every other delete it cannot probe is
+//     footprint.ErrNoProbe.
 //   - NoTeardown: the scopes the tool tears down itself (lagotto: every
 //     region, whose pollers own them, and the global scope).
 //   - AccountWideLease: calque sets it, since its one teardown lease, the

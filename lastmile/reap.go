@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aws/smithy-go"
@@ -72,34 +73,145 @@ func (r *runner) leaseEndContext() (context.Context, context.CancelFunc) {
 //     finish the lease over what it missed);
 //   - every step of the plan would delete, is gone, or is kept for good,
 //     and the Deleter (a footprint.Prober) says the caller may delete each
-//     one that would delete (footprint.Finishable);
+//     one that would delete (footprint.Finishable), or, with accept (only a
+//     resume of the tool's own stale TEARDOWN lease: vouchFor), vouches for
+//     a delete it cannot probe that accept accepts
+//     (footprint.FinishableVouched, libs#121);
 //   - the caller may make every lifecycle write the teardown makes on
 //     claimScope's item (lifecycle.Client.ProbeTeardown);
 //   - and, once more, after the probes, room in the budget (the claim
 //     checks it a last time).
-func (r *runner) finishable(ctx context.Context, claimScope string, p *footprint.Plan, report *footprint.Result, needFootprint bool) string {
+//
+// vouched is the index in p.Steps of each step accepted on the Deleter's
+// vouch, when the check passes.
+func (r *runner) finishable(ctx context.Context, claimScope string, p *footprint.Plan, report *footprint.Result, needFootprint bool,
+	accept func(footprint.Resource) error) (why string, vouched []int) {
 	if why := r.roomToClaim(); why != "" {
-		return why
+		return why, nil
 	}
 	if needFootprint && r.footprintErr != "" {
-		return r.footprintErr
+		return r.footprintErr, nil
 	}
 	if p != nil && len(p.Steps) > 0 {
 		d, _ := r.deleter()
-		if _, err := call1(ctx, func() (struct{}, error) { return struct{}{}, footprint.Finishable(ctx, p, report, d) }); err != nil {
-			return err.Error()
+		var err error
+		vouched, err = call1(ctx, func() ([]int, error) {
+			if accept == nil {
+				return nil, footprint.Finishable(ctx, p, report, d)
+			}
+			return footprint.FinishableVouched(ctx, p, report, d, accept)
+		})
+		if err != nil {
+			return err.Error(), nil
 		}
 	}
 	if _, err := call1(ctx, func() (struct{}, error) {
 		return struct{}{}, r.o.Lifecycle.ProbeTeardown(ctx, r.o.Tool, claimScope)
 	}); err != nil {
 		if permission.Denied(err) {
-			return "may not write the lease: " + err.Error()
+			return "may not write the lease: " + err.Error(), nil
 		}
-		return "cannot tell whether it may write the lease: " + err.Error()
+		return "cannot tell whether it may write the lease: " + err.Error(), nil
 	}
-	return r.roomToClaim()
+	if why := r.roomToClaim(); why != "" {
+		return why, nil
+	}
+	return "", vouched
 }
+
+// ownStaleTeardown reports whether it, which the caller found under a stale
+// lease, is the tool's own teardown whose holder died: the tool's item,
+// TEARDOWN (claimed after its grace, and never given back), under a teardown
+// claim, not a lock. Only resuming it may rely on a Deleter's vouch for a
+// delete it cannot probe (libs#121); an IDLE item under a stale lease, and
+// every claim that starts a teardown (the idle teardown, the residue's
+// fence), may not.
+func (r *runner) ownStaleTeardown(it lifecycle.Item) bool {
+	return it.Tool == r.o.Tool && it.State == lifecycle.StateTeardown && it.Lease != nil && it.Lease.Kind == ""
+}
+
+// vouchFor is the accept of footprint.FinishableVouched for a resume of the
+// tool's own stale teardown, over p (libs#121): a step whose delete the
+// Deleter cannot probe but vouches for is accepted only if it passes
+// footprint.Deletable both as planned (the footprint's row, with its tags)
+// and as read live (the Describe of the report-mode run the plan was judged
+// by, in seen, overlaid as Execute's re-check overlays it: footprint.Live).
+// A step with no live read is refused.
+func vouchFor(p *footprint.Plan, seen *described) func(footprint.Resource) error {
+	return func(planned footprint.Resource) error {
+		if ok, why := footprint.Deletable(planned, p.Tool, p.Patterns); !ok {
+			return errors.New("its planned row fails the guard: " + why)
+		}
+		fresh, ok := seen.get(planned.ARN)
+		if !ok {
+			return errors.New("it was not read live")
+		}
+		if ok, why := footprint.Deletable(footprint.Live(planned, fresh), p.Tool, p.Patterns); !ok {
+			return errors.New("its live tags fail the guard: " + why)
+		}
+		return nil
+	}
+}
+
+// described records what a Deleter's Describe returned, by ARN: the live
+// state a report-mode plan was judged by (plannedLive). It is safe for
+// concurrent use: call1 may return before the Execute it runs is over.
+type described struct {
+	mu   sync.Mutex
+	seen map[string]footprint.Resource
+}
+
+func (s *described) put(arn string, r footprint.Resource) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seen == nil {
+		s.seen = map[string]footprint.Resource{}
+	}
+	s.seen[arn] = r
+}
+
+func (s *described) get(arn string) (footprint.Resource, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, ok := s.seen[arn]
+	return r, ok
+}
+
+// recording is a Deleter that records each Describe that d answers without
+// an error in seen. Only report mode's Execute plans with it, which calls
+// Describe alone; its Delete is d's.
+type recording struct {
+	footprint.Deleter
+	seen *described
+}
+
+func (d recording) Describe(ctx context.Context, r footprint.Resource) (footprint.Resource, error) {
+	fresh, err := d.Deleter.Describe(ctx, r)
+	if err == nil {
+		d.seen.put(r.ARN, fresh)
+	}
+	return fresh, err
+}
+
+// noteVouched notes each step of p accepted on the Deleter's vouch (vouched,
+// from finishable), so that a reader of the log sees each delete a reap
+// makes with no probe to say the caller may (libs#121).
+func (r *runner) noteVouched(sc string, p *footprint.Plan, vouched []int) {
+	for _, i := range vouched {
+		res := p.Steps[i].Resource
+		r.note("%s: %s %s: accepted with no probe: %s; it passes footprint.Deletable as planned and as read live, and this resumes %s's own stale teardown",
+			sc, res.Type, res.ARN, vouchedWhy, r.o.Tool)
+	}
+}
+
+// What the log says of a step accepted, or one a reap would accept, on the
+// Deleter's vouch (libs#121).
+const (
+	// vouchedWhy: why reap mode accepted it.
+	vouchedWhy = "its delete cannot be probed, and the Deleter vouches that it never reports a refusal as not found (footprint.ErrNoProbeVouched)"
+	// vouchedIf: when report mode says a reap would.
+	vouchedIf = "the Deleter vouches that it never reports a refusal as not found (footprint.ErrNoProbeVouched): it passes footprint.Deletable as planned and as read live"
+)
 
 // notTaken records a would-action reap mode judged due but did not take,
 // with why, and the plan it would have run.
@@ -127,19 +239,31 @@ func joinDetail(a, b string) string {
 // one was claimed after its grace) and runs the plan. A caller with
 // FullVisibility reads the activity signals before the claim (in use, or
 // cannot tell: not claimed, nothing written) and again under the lease.
+//
+// Only here, and only for the tool's own TEARDOWN item (ownStaleTeardown),
+// does the finish check accept a delete the Deleter cannot probe but vouches
+// for, on a row that passes the guard as planned and as read live (vouchFor,
+// libs#121). Each such row is noted before the claim, and its delete, if
+// made, says so.
 func (r *runner) resumeReap(ctx context.Context, sc string, it lifecycle.Item, a Action) {
 	o := &r.o
-	p, report := r.planned(ctx, sc, r.scopeResources(ctx, sc))
+	p, report, seen := r.plannedLive(ctx, sc, r.scopeResources(ctx, sc))
 	if o.FullVisibility {
 		if why := r.activityBlocks(ctx, sc); why != "" {
 			r.notTaken(a, sc, p, report, why)
 			return
 		}
 	}
-	if why := r.finishable(ctx, sc, p, report, true); why != "" {
+	var accept func(footprint.Resource) error
+	if r.ownStaleTeardown(it) {
+		accept = vouchFor(p, seen)
+	}
+	why, vouched := r.finishable(ctx, sc, p, report, true, accept)
+	if why != "" {
 		r.notTaken(a, sc, p, report, why)
 		return
 	}
+	r.noteVouched(sc, p, vouched)
 	grace := time.Duration(0)
 	if it.State == lifecycle.StateIdle {
 		grace = o.Grace
@@ -152,7 +276,7 @@ func (r *runner) resumeReap(ctx context.Context, sc string, it lifecycle.Item, a
 	if o.FullVisibility && !r.stillIdle(ctx, sc, lease) {
 		return
 	}
-	r.reapPlan(ctx, sc, p, lease)
+	r.reapPlan(ctx, sc, p, lease, vouched)
 }
 
 // activityBlocks reads the activity signals of a tool with FullVisibility
@@ -216,7 +340,9 @@ func (r *runner) idleReap(ctx context.Context, sc string) {
 		Detail: fmt.Sprintf("idle since %s, %s; grace %s", it.IdleSince.Format(time.RFC3339), idleFor.Round(time.Minute), o.Grace),
 	}
 	p, report := r.planned(ctx, sc, r.scopeResources(ctx, sc))
-	if why := r.finishable(ctx, sc, p, report, true); why != "" {
+	// A fresh claim: a delete it cannot probe claims nothing, vouched or
+	// not (libs#121).
+	if why, _ := r.finishable(ctx, sc, p, report, true, nil); why != "" {
 		r.notTaken(a, sc, p, report, why)
 		return
 	}
@@ -228,7 +354,7 @@ func (r *runner) idleReap(ctx context.Context, sc string) {
 	if !r.stillIdle(ctx, sc, lease) {
 		return
 	}
-	r.reapPlan(ctx, sc, p, lease)
+	r.reapPlan(ctx, sc, p, lease, nil)
 }
 
 // observeActive records what reap mode's idle check saw, active, as the
@@ -431,8 +557,9 @@ func (r *runner) stillIdle(ctx context.Context, sc string, lease *lifecycle.Leas
 // use: activity, which restarts the grace); Suspend otherwise (IDLE,
 // incomplete, its grace kept, no lease left for a creator to wait on). A
 // lease lost along the way (a creator or another caller took it over) is
-// left to its new holder.
-func (r *runner) reapPlan(ctx context.Context, sc string, p *footprint.Plan, lease *lifecycle.Lease) {
+// left to its new holder. vouched are the steps the finish check accepted on
+// the Deleter's vouch (libs#121), whose deletes say so.
+func (r *runner) reapPlan(ctx context.Context, sc string, p *footprint.Plan, lease *lifecycle.Lease, vouched []int) {
 	var res *footprint.Result
 	var err error
 	if p != nil && len(p.Steps) > 0 {
@@ -441,7 +568,7 @@ func (r *runner) reapPlan(ctx context.Context, sc string, p *footprint.Plan, lea
 		res, err = call1(wctx, func() (*footprint.Result, error) { return footprint.Execute(wctx, p, footprint.ModeReap, d, lease) })
 		cancel()
 		if res != nil {
-			r.reapRows(sc, p, res)
+			r.reapRows(sc, p, res, vouched)
 		}
 	}
 	deleted := count(res, footprint.OutcomeDeleted)
@@ -462,14 +589,28 @@ func (r *runner) reapPlan(ctx context.Context, sc string, p *footprint.Plan, lea
 }
 
 // reapRows records a reap-mode run: a did-delete for each step deleted, a
-// warning for each that failed or stopped, and a note for the rest.
-func (r *runner) reapRows(sc string, p *footprint.Plan, out *footprint.Result) {
+// warning for each that failed or stopped, and a note for the rest. A step
+// in vouched (accepted on the Deleter's vouch, with no probe: libs#121) says
+// so in its did-delete's Detail and in its warning.
+func (r *runner) reapRows(sc string, p *footprint.Plan, out *footprint.Result, vouched []int) {
+	unprobed := make(map[int]bool, len(vouched))
+	for _, i := range vouched {
+		unprobed[i] = true
+	}
 	for i, a := range out.Actions {
 		res := p.Steps[i].Resource
+		detail := ""
+		if unprobed[i] {
+			detail = "deleted with no probe: " + vouchedWhy
+		}
 		switch a.Outcome {
 		case footprint.OutcomeDeleted:
-			r.did(Action{Kind: KindDelete, Scope: sc, Region: res.Region, Target: a.ARN, Type: a.Type, Name: a.Name})
+			r.did(Action{Kind: KindDelete, Scope: sc, Region: res.Region, Target: a.ARN, Type: a.Type, Name: a.Name, Detail: detail})
 		case footprint.OutcomeFailed, footprint.OutcomeStopped:
+			if unprobed[i] {
+				r.warn("%s: %s: %s, with no probe (footprint.ErrNoProbeVouched): %v", sc, a.ARN, a.Reason, a.Err)
+				continue
+			}
 			r.warn("%s: %s: %s: %v", sc, a.ARN, a.Reason, a.Err)
 		default:
 			r.note("%s: %s: %s (%s)", sc, a.ARN, a.Outcome, a.Reason)
@@ -602,7 +743,7 @@ func (r *runner) residueReap(ctx context.Context, all []string, mk *lifecycle.Re
 			return left
 		}
 	}
-	if why := r.finishable(ctx, sc, p, report, false); why != "" {
+	if why, _ := r.finishable(ctx, sc, p, report, false, nil); why != "" {
 		if markerOnly {
 			r.notTaken(r.markerAction(mk, ""), sc, nil, nil, why)
 			return ""
@@ -660,7 +801,7 @@ func (r *runner) residueReap(ctx context.Context, all []string, mk *lifecycle.Re
 	res, err = call1(wctx, func() (*footprint.Result, error) { return footprint.Execute(wctx, p, mode, d, el) })
 	cancel()
 	if res != nil && !markerOnly {
-		r.reapRows(sc, p, res)
+		r.reapRows(sc, p, res, nil)
 	}
 	switch {
 	case errors.Is(err, lifecycle.ErrLeaseLost):

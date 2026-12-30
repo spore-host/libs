@@ -412,7 +412,7 @@ func runStep(ctx context.Context, plan *Plan, mode Mode, deleter Deleter, lease 
 		a.Outcome, a.Reason, a.Err = OutcomeFailed, "re-check failed", fmt.Errorf("footprint: describe %s: %w", r.ARN, err)
 		return
 	}
-	if ok, why := Deletable(live(r, fresh), plan.Tool, plan.Patterns); !ok {
+	if ok, why := Deletable(Live(r, fresh), plan.Tool, plan.Patterns); !ok {
 		a.Outcome, a.Reason = OutcomeRefused, "changed since the plan: "+why
 		return
 	}
@@ -451,10 +451,12 @@ func plannedReason(r Resource, why string) string {
 	return why
 }
 
-// live is the planned resource with what Describe reported overlaid: always
-// the tags (a resource Describe reports untagged is untagged), and the name,
-// class, ownership and StackReleased when Describe sets them.
-func live(planned, fresh Resource) Resource {
+// Live is the planned resource with what Describe reported (fresh) overlaid:
+// always the tags (a resource Describe reports untagged is untagged), and the
+// name, class, ownership and StackReleased when Describe sets them. It is the
+// resource Execute's re-check applies Deletable to, for a caller that re-checks
+// a resource from its own Describe as Execute does (libs#121).
+func Live(planned, fresh Resource) Resource {
 	r := planned
 	r.Tags = fresh.Tags
 	if fresh.Name != "" {
