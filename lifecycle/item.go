@@ -83,6 +83,14 @@ type Item struct {
 	// Incomplete: a teardown stopped partway and suspended its lease
 	// (Lease.Suspend); the next backstop resumes it. Any activity clears it.
 	Incomplete bool
+	// ResidueOf is set only on a residue marker that ListItems lists
+	// (libs#118, MarkResidue): the tool whose residue it records. A marker is
+	// no tool item: its Tool, Scope and State are empty and it holds nothing
+	// a tool item does, so it is never in use, held, leased, idle (IdleFor)
+	// or incomplete, and a reader that keys on Tool and Scope skips it. It
+	// is in ListItems for what it does: keep the table (CloseTableIfEmpty
+	// counts every item).
+	ResidueOf tags.Tool
 }
 
 // MarkInfo is a creator mark: its token (what Mark returned) and when it was
@@ -148,6 +156,7 @@ func decodeItem(m map[string]types.AttributeValue) Item {
 		Scope:     str(m, attrScope),
 		State:     State(str(m, attrState)),
 		IdleSince: parseTime(str(m, attrIdleSince)),
+		ResidueOf: residueOf(str(m, attrPK)),
 	}
 	if n, ok := m[attrEpoch].(*types.AttributeValueMemberN); ok {
 		it.Epoch, _ = strconv.ParseInt(n.Value, 10, 64)
@@ -383,11 +392,15 @@ func (c *Client) LeaseStale(it Item) bool {
 	return it.Lease != nil && c.leaseStale(it.Lease, c.now())
 }
 
-// ListItems returns every tool item in region's table, of every tool and
-// scope, with a strongly consistent scan; the closing sentinel is left out.
-// exists is false when the table does not exist or is not accepting reads
-// (CREATING or DELETING). It writes nothing, so a caller in report mode can
-// see whether the table is empty without CloseTableIfEmpty's sentinel write.
+// ListItems returns every item in region's table with a strongly consistent
+// scan: every tool item, of every tool and scope, and every residue marker
+// (Item.ResidueOf set: see MarkResidue), which every version of it has
+// listed as an item of no tool, scope or state; the closing sentinel is
+// left out. So an empty list is a table CloseTableIfEmpty would close, and
+// a caller that judges tool items skips the ones with no Tool. exists is
+// false when the table does not exist or is not accepting reads (CREATING
+// or DELETING). It writes nothing, so a caller in report mode can see
+// whether the table is empty without CloseTableIfEmpty's sentinel write.
 func (c *Client) ListItems(ctx context.Context, region string) (items []Item, exists bool, err error) {
 	a, err := c.api(region)
 	if err != nil {

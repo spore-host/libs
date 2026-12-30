@@ -92,9 +92,9 @@ func (c *Client) ensureTableMade(ctx context.Context, a API, region string, tool
 	}
 }
 
-// CloseTableIfEmpty deletes the lifecycle table in region if no tool item is
-// left in it. It reports whether the table is gone (deleted now, or already
-// absent).
+// CloseTableIfEmpty deletes the lifecycle table in region if no item is
+// left in it: no tool item and no residue marker (MarkResidue). It reports
+// whether the table is gone (deleted now, or already absent).
 //
 // It first writes the closing sentinel, on condition that there is none (or
 // only a stale one: sentinelStale), so no creator can add an item from then
@@ -122,7 +122,10 @@ func (c *Client) ensureTableMade(ctx context.Context, a API, region string, tool
 // the control region's table while such residue is left strands it: no last
 // mile can remove it after that. A caller that knows of residue there
 // removes it first, or leaves the table in place while it is left (libs#116);
-// lastmile does both for its own tool's residue.
+// lastmile does both for its own tool's residue. For another tool's residue,
+// which no caller can see, the tool that leaves it writes its residue
+// marker there (MarkResidue, Lease.FinishLeavingResidue), and this keeps the
+// table while the marker is there, as it keeps it for any item (libs#118).
 func (c *Client) CloseTableIfEmpty(ctx context.Context, region string) (bool, error) {
 	a, err := c.api(region)
 	if err != nil {
@@ -191,8 +194,8 @@ func (c *Client) tableGone(ctx context.Context, a API) bool {
 	return isNotFound(err)
 }
 
-// countItems counts the items other than the sentinel, with a strongly
-// consistent scan.
+// countItems counts the items other than the sentinel (tool items and
+// residue markers alike), with a strongly consistent scan.
 func (c *Client) countItems(ctx context.Context, a API) (int, error) {
 	var start map[string]types.AttributeValue
 	count := 0

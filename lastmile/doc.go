@@ -73,8 +73,20 @@
 //     since), so that it does not keep the next run from judging the
 //     residue. The lease needs the control region's table: with none, the
 //     residue waits for a backstop or a creator to make it.
+//   - The tool's residue marker (lifecycle.MarkResidue, libs#118: written by
+//     a component of the tool, such as spawn's self-hosted reaper, that
+//     finishes its global item with residue still left) is cleared under
+//     that same lease once the residue is all gone, deleted by this run or
+//     gone already, before the table is judged (KindClearResidueMarker).
+//     With only the marker to clear, the lease is taken for it alone, the
+//     residue read again under it, and nothing deleted. A marker written
+//     again since it was read (lifecycle.Lease.ClearResidue compares its
+//     token), one the caller may not clear (lifecycle.ProbeClearResidue),
+//     or any of the residue left keeps the marker. Only a tool that lists
+//     its Residue has its marker judged.
 //   - An empty lifecycle table is closed with lifecycle.Client.CloseTableIfEmpty,
-//     which re-checks under its sentinel that no tool's item is left. The
+//     which re-checks under its sentinel that no tool's item, and no
+//     tool's residue marker, is left. The
 //     table is the suite's (footprint.ToolShared): no footprint plan deletes
 //     it, and this is the only way it goes. The control region's table holds
 //     the global lease the residue is removed under, and Run never makes a
@@ -246,10 +258,13 @@
 // tool's residue (an item of the tool remains or cannot be read, the residue
 // could not be planned, or a step of it was not removed: not taken, in use,
 // failed), the table is kept even when it is empty, with a note: closed, it
-// would leave that residue nothing to take its lease in. Report mode judges
-// it the same way, at the same point, counting what a reap would delete as
-// removed. Without a ControlRegion there is no global scope, and each
-// region's table is checked in its own scope.
+// would leave that residue nothing to take its lease in. A residue marker
+// keeps it too, any tool's, with a note naming the tool: the residue it
+// records is left, and only that tool's last mile clears it. Report mode
+// judges it the same way, at the same point, counting what a reap would
+// delete, and the marker a reap would clear, as removed. Without a
+// ControlRegion there is no global scope, and each region's table is checked
+// in its own scope.
 //
 // Each scope plans its own rows: a footprint row's Region is its scope. A
 // tool whose teardown lease is account-wide (calque's: one lease, the global

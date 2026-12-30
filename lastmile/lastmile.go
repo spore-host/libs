@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -182,6 +183,11 @@ const (
 	// KindCloseTable: delete an empty spore-host-lifecycle table
 	// (lifecycle.Client.CloseTableIfEmpty).
 	KindCloseTable Kind = "close-table"
+	// KindClearResidueMarker: remove the tool's residue marker
+	// (lifecycle.ResidueKey) under the global lease, once the residue it
+	// records is gone (libs#118). Target is the marker's key, Region the
+	// control region.
+	KindClearResidueMarker Kind = "clear-residue-marker"
 )
 
 // Action is one thing Run would do (Result.WouldDo) or did (Result.Did).
@@ -211,6 +217,8 @@ func (a Action) String() string {
 		s = "delete " + a.Type + " " + a.Target
 	case KindCloseTable:
 		s = "close table " + a.Target + " in " + a.Region
+	case KindClearResidueMarker:
+		s = "clear residue marker " + a.Target + " in " + a.Region
 	default:
 		s = string(a.Kind) + " " + a.Target
 	}
@@ -235,8 +243,8 @@ type Result struct {
 	// says why ("not taken: ...").
 	WouldDo []Action `json:"would_do"`
 	// Did is every action Run took: a lease claimed (resume-teardown,
-	// idle-teardown), a resource deleted, a table closed. Always empty in
-	// report mode.
+	// idle-teardown), a resource deleted, a residue marker cleared
+	// (KindClearResidueMarker), a table closed. Always empty in report mode.
 	Did []Action `json:"did"`
 	// Notes are what Run checked and left alone, and why.
 	Notes []string `json:"notes"`
@@ -397,6 +405,10 @@ type runner struct {
 	// tool's residue ("" when none is left, or the tool has none): the
 	// control region's table is then kept (table).
 	residueLeft string
+	// markerGoes: in report mode, the residue step found the residue gone
+	// and would clear the tool's residue marker (libs#118), so the control
+	// region's table is judged without it, as a reap would leave it.
+	markerGoes bool
 }
 
 func (r *runner) logf(format string, args ...any) {
@@ -812,6 +824,10 @@ func inUseBy(lc *lifecycle.Client, it lifecycle.Item) string {
 // comes first (libs#116); and it is kept while the residue step left any of
 // the tool's residue (residueLeft). A run that stops before the global scope
 // leaves it unjudged, as does one in which the global scope is not due.
+//
+// A residue marker (libs#118, any tool's) is an item, so it keeps the table
+// too, with a note naming its tool: that tool's residue is left, and its
+// last mile needs the lease in this table to remove it.
 func (r *runner) table(ctx context.Context, sc string) {
 	region, err := r.o.Lifecycle.RegionFor(sc)
 	if err != nil || r.tablesChecked[region] {
@@ -825,6 +841,10 @@ func (r *runner) table(ctx context.Context, sc string) {
 	}
 	r.tablesChecked[region] = true
 	items, exists, err := call2(ctx, func() ([]lifecycle.Item, bool, error) { return r.o.Lifecycle.ListItems(ctx, region) })
+	if sc == lifecycle.ScopeGlobal && r.markerGoes {
+		items = withoutMarker(items, r.o.Tool)
+	}
+	toolItems, markers := splitMarkers(items)
 	switch {
 	case err != nil:
 		r.warn("list %s in %s: %v", lifecycle.TableName, region, err)
@@ -840,9 +860,47 @@ func (r *runner) table(ctx context.Context, sc string) {
 			return
 		}
 		r.would(a)
+	case toolItems == 0:
+		r.note("%s in %s kept: it holds %s: the tool's last mile clears it once that residue is gone, under the global lease, which lives in this table (libs#118)",
+			lifecycle.TableName, region, markers)
+	case markers != "":
+		r.note("%s in %s holds %d tool item(s) and %s; kept", lifecycle.TableName, region, toolItems, markers)
 	default:
-		r.note("%s in %s holds %d tool item(s); kept", lifecycle.TableName, region, len(items))
+		r.note("%s in %s holds %d tool item(s); kept", lifecycle.TableName, region, toolItems)
 	}
+}
+
+// withoutMarker is items without tool's residue marker.
+func withoutMarker(items []lifecycle.Item, tool tags.Tool) []lifecycle.Item {
+	var out []lifecycle.Item
+	for _, it := range items {
+		if it.ResidueOf != tool {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// splitMarkers counts the tool items of items, and names its residue
+// markers' tools ("the residue marker of spawn"; "" for none).
+func splitMarkers(items []lifecycle.Item) (int, string) {
+	var tools []string
+	n := 0
+	for _, it := range items {
+		if it.ResidueOf != "" {
+			tools = append(tools, string(it.ResidueOf))
+			continue
+		}
+		n++
+	}
+	switch len(tools) {
+	case 0:
+		return n, ""
+	case 1:
+		return n, "the residue marker of " + tools[0]
+	}
+	sort.Strings(tools)
+	return n, "the residue markers of " + strings.Join(tools, ", ")
 }
 
 // residue reports the tool's residue as removable once no lifecycle item of
@@ -851,6 +909,15 @@ func (r *runner) table(ctx context.Context, sc string) {
 // residue): an item of the tool remains (or cannot be read), the residue
 // could not be planned, or a step of it was not removed (in report mode: one
 // a reap would not remove).
+//
+// And the tool's residue marker (libs#118, lifecycle.MarkResidue), read
+// before the residue is: once every step of the residue's plan is gone (or
+// kept for good), or deleted, the marker is cleared, under the global lease,
+// before the table is judged (residueReap); in report mode that is reported
+// (KindClearResidueMarker). While any of the residue is left, the marker is
+// kept, and so is the table that holds it. Only a tool that lists its
+// Residue has its marker judged: with none listed, nothing says the residue
+// is gone, and a marker the tool's other components wrote is left to them.
 func (r *runner) residue(ctx context.Context, all []string) string {
 	o := &r.o
 	if len(o.Residue) == 0 {
@@ -859,15 +926,52 @@ func (r *runner) residue(ctx context.Context, all []string) string {
 	if why := r.itemLeft(ctx, all, "residue kept"); why != "" {
 		return why
 	}
+	mk := r.marker(ctx)
 	if r.reap {
-		return r.residueReap(ctx, all)
+		return r.residueReap(ctx, all, mk)
 	}
 	p, out := r.planned(ctx, lifecycle.ScopeGlobal, o.Residue)
 	if out == nil {
 		return "its plan could not be made"
 	}
 	r.reportRows(lifecycle.ScopeGlobal, p, out, "")
-	return residueLeftBy(out)
+	left := residueLeftBy(out)
+	switch {
+	case mk == nil:
+	case left == "":
+		r.would(r.markerAction(mk, "the residue is gone, or would be; a reap clears the marker under the global lease"))
+		r.markerGoes = true
+	default:
+		r.markerKept(mk, left)
+	}
+	return left
+}
+
+// marker is the tool's residue marker (libs#118), read in the control
+// region, or nil for none. One it cannot read is nil too, with a warning:
+// it is then not cleared, and the table check, which lists every item,
+// still finds it.
+func (r *runner) marker(ctx context.Context) *lifecycle.Residue {
+	mk, ok, err := call2(ctx, func() (lifecycle.Residue, bool, error) { return r.o.Lifecycle.GetResidue(ctx, r.o.Tool) })
+	switch {
+	case err != nil:
+		r.warn("residue marker not judged: read %s: %v", lifecycle.ResidueKey(r.o.Tool), err)
+		return nil
+	case !ok:
+		return nil
+	}
+	return &mk
+}
+
+// markerAction is the clear of mk, with detail.
+func (r *runner) markerAction(mk *lifecycle.Residue, detail string) Action {
+	return Action{Kind: KindClearResidueMarker, Scope: lifecycle.ScopeGlobal, Region: r.controlRegion,
+		Target: lifecycle.ResidueKey(mk.Tool), Detail: detail}
+}
+
+// markerKept notes that mk stays, with the residue left.
+func (r *runner) markerKept(mk *lifecycle.Residue, left string) {
+	r.note("residue marker %s kept: the residue is left (%s)", lifecycle.ResidueKey(mk.Tool), left)
 }
 
 // itemLeft says which lifecycle item of the tool remains in any of all, or
@@ -900,14 +1004,19 @@ func residueLeftBy(out *footprint.Result) string {
 		case a.Outcome == footprint.OutcomeDeleted, a.Outcome == footprint.OutcomeGone, a.Outcome == footprint.OutcomeKept,
 			a.Outcome == footprint.OutcomeWouldDelete && out.Mode == footprint.ModeReport:
 		default:
-			name := a.Name
-			if name == "" {
-				name = a.ARN
-			}
-			left = append(left, name+" "+string(a.Outcome))
+			left = append(left, stepName(a))
 		}
 	}
 	return strings.Join(left, ", ")
+}
+
+// stepName is a step's resource (its Name, else its ARN) and outcome.
+func stepName(a footprint.Action) string {
+	name := a.Name
+	if name == "" {
+		name = a.ARN
+	}
+	return name + " " + string(a.Outcome)
 }
 
 // scopeResources returns the footprint's resources a teardown in scope
