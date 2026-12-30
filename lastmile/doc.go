@@ -76,7 +76,10 @@
 //   - An empty lifecycle table is closed with lifecycle.Client.CloseTableIfEmpty,
 //     which re-checks under its sentinel that no tool's item is left. The
 //     table is the suite's (footprint.ToolShared): no footprint plan deletes
-//     it, and this is the only way it goes.
+//     it, and this is the only way it goes. The control region's table holds
+//     the global lease the residue is removed under, and Run never makes a
+//     table, so it is closed only after the residue, and kept while any of
+//     the tool's residue is left (libs#116; see Scopes).
 //
 // Every delete goes through footprint.Execute in footprint.ModeReap, so it
 // passes footprint.Deletable (the tool's tag, no other tool's claim, a
@@ -229,6 +232,20 @@
 // scope, due or not: one item anywhere keeps it. So the residue check needs a
 // ControlRegion, and Regions must list every region the tool can have used,
 // not just the one this command touched.
+//
+// The control region's table is the global scope's, not its region's
+// (libs#116): with a global scope, the control region's own scope does not
+// check it, and the global scope checks it once, after the residue, whose
+// removal needs the global lease in it. A run that stops before the global
+// scope (the budget, a cancel), or in which the global scope is not due,
+// leaves it for a later run. And while the residue step leaves any of the
+// tool's residue (an item of the tool remains or cannot be read, the residue
+// could not be planned, or a step of it was not removed: not taken, in use,
+// failed), the table is kept even when it is empty, with a note: closed, it
+// would leave that residue nothing to take its lease in. Report mode judges
+// it the same way, at the same point, counting what a reap would delete as
+// removed. Without a ControlRegion there is no global scope, and each
+// region's table is checked in its own scope.
 //
 // # Integrating it (spawn, lagotto, calque)
 //

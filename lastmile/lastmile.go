@@ -105,7 +105,9 @@ type Options struct {
 	Patterns []footprint.NamePattern
 	// Residue are resources that outlive every scope's teardown (lagotto's
 	// shared invoke role, ...). They are judged removable only once no
-	// lifecycle item of Tool remains in any scope.
+	// lifecycle item of Tool remains in any scope, and removed under the
+	// global lease. While any of them is left, the control region's table,
+	// which holds that lease, is kept (libs#116).
 	Residue []footprint.Resource
 	// NoTeardown are scopes Run never tears down, in either mode: the tool
 	// tears them down itself, outside Run (lagotto's pollers their regions,
@@ -371,6 +373,14 @@ type runner struct {
 	footprint     *footprint.Report
 	footprintErr  string
 	tablesChecked map[string]bool
+	// controlRegion is the region of the global scope's items when the
+	// global scope is among the scopes: its table is the global scope's to
+	// judge (table), not that region's own.
+	controlRegion string
+	// residueLeft says why the global scope's residue step left some of the
+	// tool's residue ("" when none is left, or the tool has none): the
+	// control region's table is then kept (table).
+	residueLeft string
 }
 
 func (r *runner) logf(format string, args ...any) {
@@ -485,6 +495,9 @@ func (r *runner) run(parent context.Context) {
 	if len(scopes) == 0 {
 		r.skip("no usable region")
 		return
+	}
+	if scopes[len(scopes)-1] == lifecycle.ScopeGlobal {
+		r.controlRegion, _ = o.Lifecycle.RegionFor(lifecycle.ScopeGlobal)
 	}
 
 	st, err := loadState(o.StatePath)
@@ -635,10 +648,11 @@ func (r *runner) scope(ctx context.Context, sc string, all []string) {
 		r.idle(ctx, sc, it, ok)
 	}
 
-	// The residue before the table: a reap of it finishes the global item,
-	// which can leave the control region's table empty.
+	// The residue before the table: it is removed under the global lease,
+	// which lives in the control region's table, and a reap of it finishes
+	// the global item, which can leave that table empty (libs#116).
 	if sc == lifecycle.ScopeGlobal && ctx.Err() == nil {
-		r.residue(ctx, all)
+		r.residueLeft = r.residue(ctx, all)
 	}
 	if ctx.Err() == nil {
 		r.table(ctx, sc)
@@ -755,9 +769,20 @@ func inUseBy(lc *lifecycle.Client, it lifecycle.Item) string {
 
 // table reports an empty lifecycle table in the scope's region, once per
 // region, and in reap mode closes it.
+//
+// The control region's table holds the global lease, under which the
+// residue is removed (residueReap), and the last mile never makes a table.
+// So while the global scope is among the scopes, that table is the global
+// scope's to judge, after the residue, and not its own region's, whose scope
+// comes first (libs#116); and it is kept while the residue step left any of
+// the tool's residue (residueLeft). A run that stops before the global scope
+// leaves it unjudged, as does one in which the global scope is not due.
 func (r *runner) table(ctx context.Context, sc string) {
 	region, err := r.o.Lifecycle.RegionFor(sc)
 	if err != nil || r.tablesChecked[region] {
+		return
+	}
+	if sc != lifecycle.ScopeGlobal && region == r.controlRegion {
 		return
 	}
 	if r.tablesChecked == nil {
@@ -769,6 +794,9 @@ func (r *runner) table(ctx context.Context, sc string) {
 	case err != nil:
 		r.warn("list %s in %s: %v", lifecycle.TableName, region, err)
 	case !exists:
+	case len(items) == 0 && sc == lifecycle.ScopeGlobal && r.residueLeft != "":
+		r.note("%s in %s kept: %s's residue is left (%s), and removing it takes the global lease, which lives in this table",
+			lifecycle.TableName, region, r.o.Tool, r.residueLeft)
 	case len(items) == 0:
 		a := Action{Kind: KindCloseTable, Scope: sc, Region: region, Target: lifecycle.TableName,
 			Detail: "no tool item left; CloseTableIfEmpty re-checks under its sentinel"}
@@ -783,40 +811,68 @@ func (r *runner) table(ctx context.Context, sc string) {
 }
 
 // residue reports the tool's residue as removable once no lifecycle item of
-// the tool remains in any scope, and in reap mode removes it.
-func (r *runner) residue(ctx context.Context, all []string) {
+// the tool remains in any scope, and in reap mode removes it. It says why
+// any of the residue is left after it ("" for none, and for a tool with no
+// residue): an item of the tool remains (or cannot be read), the residue
+// could not be planned, or a step of it was not removed (in report mode: one
+// a reap would not remove).
+func (r *runner) residue(ctx context.Context, all []string) string {
 	o := &r.o
 	if len(o.Residue) == 0 {
-		return
+		return ""
 	}
-	if !r.noResidueItems(ctx, all, "residue kept") {
-		return
+	if why := r.itemLeft(ctx, all, "residue kept"); why != "" {
+		return why
 	}
 	if r.reap {
-		r.residueReap(ctx, all)
-		return
+		return r.residueReap(ctx, all)
 	}
-	r.plan(ctx, lifecycle.ScopeGlobal, o.Residue)
+	p, out := r.planned(ctx, lifecycle.ScopeGlobal, o.Residue)
+	if out == nil {
+		return "its plan could not be made"
+	}
+	r.reportRows(lifecycle.ScopeGlobal, p, out, "")
+	return residueLeftBy(out)
 }
 
-// noResidueItems reports whether no lifecycle item of the tool remains in
-// any of all, with a note (prefixed why) or a warning when one does or a read
-// fails.
-func (r *runner) noResidueItems(ctx context.Context, all []string, why string) bool {
+// itemLeft says which lifecycle item of the tool remains in any of all, or
+// that one could not be read, with a note (prefixed why) or a warning; ""
+// when none remains.
+func (r *runner) itemLeft(ctx context.Context, all []string, why string) string {
 	o := &r.o
 	for _, sc := range all {
 		key := lifecycle.ItemKey(o.Tool, sc)
 		it, ok, err := call2(ctx, func() (lifecycle.Item, bool, error) { return o.Lifecycle.Get(ctx, o.Tool, sc) })
 		if err != nil {
 			r.warn("residue not judged: read %s: %v", key, err)
-			return false
+			return "read " + key + ": " + err.Error()
 		}
 		if ok {
 			r.note("%s: %s remains (state %s)", why, key, it.State)
-			return false
+			return key + " remains"
 		}
 	}
-	return true
+	return ""
+}
+
+// residueLeftBy names the residue's steps that out leaves ("" for none):
+// each one not deleted, gone or kept for good, and, in report mode, not one
+// that would delete (a reap removes it).
+func residueLeftBy(out *footprint.Result) string {
+	var left []string
+	for _, a := range out.Actions {
+		switch {
+		case a.Outcome == footprint.OutcomeDeleted, a.Outcome == footprint.OutcomeGone, a.Outcome == footprint.OutcomeKept,
+			a.Outcome == footprint.OutcomeWouldDelete && out.Mode == footprint.ModeReport:
+		default:
+			name := a.Name
+			if name == "" {
+				name = a.ARN
+			}
+			left = append(left, name+" "+string(a.Outcome))
+		}
+	}
+	return strings.Join(left, ", ")
 }
 
 // scopeResources returns the footprint's resources in scope, loading the

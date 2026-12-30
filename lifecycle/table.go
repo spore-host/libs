@@ -113,6 +113,16 @@ func (c *Client) ensureTableMade(ctx context.Context, a API, region string, tool
 // reaching DynamoDB. Within it the sentinel is at least StaleAfter/2 from
 // going stale, so no writer takes it over unless the caller stalls that long
 // between the read and the delete, or the writers' clocks are that far apart.
+//
+// It sees only items. The control region's table also holds the global
+// lease under which a tool's last mile removes the tool's residue
+// (lastmile Options.Residue: what outlives every scope's teardown, such as
+// the self-hosted spawn reaper's teardown role once the reaper has removed
+// itself), and the last mile never creates a table. So a caller that closes
+// the control region's table while such residue is left strands it: no last
+// mile can remove it after that. A caller that knows of residue there
+// removes it first, or leaves the table in place while it is left (libs#116);
+// lastmile does both for its own tool's residue.
 func (c *Client) CloseTableIfEmpty(ctx context.Context, region string) (bool, error) {
 	a, err := c.api(region)
 	if err != nil {
