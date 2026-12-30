@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.66.0] - 2026-12-30
+
 ### Added
 
 - **`lastmile.Options.AccountWideLease`** (libs#119): for a tool whose one teardown lease is account-wide (calque's). That lease is the global scope's and covers rows in every region. When the option is set, the global scope's plan is every row of the footprint, whatever its region and whether or not `Regions` lists it. This holds for a resume of a stale lease and for an idle teardown, in report mode and in reap mode. Before, the global scope planned only the global rows. A resume would then have finished calque's lease without the queues and `calque-nfs-sg` that an interrupted `calque teardown --mode reap` left behind.
@@ -725,7 +727,8 @@ of this and earlier tags (`update`, `i18n`, `catalog`, `pricing` packages).
 
 ---
 
-[Unreleased]: https://github.com/spore-host/libs/compare/v0.65.0...HEAD
+[Unreleased]: https://github.com/spore-host/libs/compare/v0.66.0...HEAD
+[0.66.0]: https://github.com/spore-host/libs/compare/v0.65.0...v0.66.0
 [0.65.0]: https://github.com/spore-host/libs/compare/v0.64.0...v0.65.0
 [0.64.0]: https://github.com/spore-host/libs/compare/v0.63.0...v0.64.0
 [0.63.0]: https://github.com/spore-host/libs/compare/v0.62.0...v0.63.0
