@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.68.0] - 2026-12-30
+
 ### Added
 
 - **`footprint.ErrNoProbeVouched` and `footprint.FinishableVouched`** (libs#121, part of): a `footprint.Prober` can now say that a delete cannot be probed, but that its `Delete` never reports a refusal, or a resource its caller cannot reach, as not found. A delete IAM refuses then fails its step instead of reading `gone`. calque's queue Deleter can make that promise since calque#281, which confirms each SQS "does not exist" against `ListQueues`.
