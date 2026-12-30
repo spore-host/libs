@@ -109,7 +109,10 @@
 //   - Every step of the plan would delete, is gone, or is kept for good (not
 //     in use, refused, or failed at the re-check), and the Deleter, a
 //     footprint.Prober, says the caller may delete each one that would
-//     delete (footprint.Finishable).
+//     delete (footprint.Finishable). A delete it cannot probe
+//     (footprint.ErrNoProbe: an SQS queue's, which has no dry run and no
+//     conditional delete) is one it cannot tell, and claims nothing, for a
+//     resume of a stale lease of the tool's own too (libs#119).
 //   - The caller may make every lifecycle write the teardown makes on the
 //     item: the claim, the heartbeats, Suspend or Release, and Finish
 //     (lifecycle.Client.ProbeTeardown). Closing a table is checked the same
@@ -224,10 +227,11 @@
 //
 // The scopes are Options.Regions, plus "global" if the lifecycle Client has a
 // ControlRegion. Each due scope is checked for a stale lease (and, with
-// FullVisibility, for idleness), and the lifecycle table in its region is
-// checked for emptiness. A lock (lifecycle LockIfUnchanged, a backstop's
-// short exclusion for its own maintenance) is not a teardown: a live one is
-// reported and left alone, and a stale one is nothing to resume. The residue
+// FullVisibility, for idleness; but see an account-wide lease, below), and
+// the lifecycle table in its region is checked for emptiness. A lock
+// (lifecycle LockIfUnchanged, a backstop's short exclusion for its own
+// maintenance) is not a teardown: a live one is reported and left alone,
+// and a stale one is nothing to resume. The residue
 // is judged in the global scope, after reading the tool's item in every
 // scope, due or not: one item anywhere keeps it. So the residue check needs a
 // ControlRegion, and Regions must list every region the tool can have used,
@@ -246,6 +250,35 @@
 // it the same way, at the same point, counting what a reap would delete as
 // removed. Without a ControlRegion there is no global scope, and each
 // region's table is checked in its own scope.
+//
+// Each scope plans its own rows: a footprint row's Region is its scope. A
+// tool whose teardown lease is account-wide (calque's: one lease, the global
+// scope's, over its IAM and its regional queues and security group) sets
+// Options.AccountWideLease (libs#119), and then:
+//
+//   - The global scope's plan is every row of the footprint, in every
+//     region, whether or not Regions lists it: for a resume and for an idle
+//     teardown, in report mode and in reap mode. Each row's would-delete or
+//     delete has Scope "global" and the row's own Region. Without it, a
+//     resume would finish the lease over the regional rows its plan left
+//     out.
+//   - No region's scope plans, resumes or judges idle a teardown of its own,
+//     so no row is planned twice. The tool takes no lease in a region; a
+//     stale one found there is reported and left alone. A region's item is
+//     still read for the residue check.
+//   - Every rule above holds for the one plan as a whole. A footprint with
+//     warnings claims nothing; one row in use anywhere, refused, failed, or
+//     whose delete cannot be probed, claims nothing; Execute heartbeats and
+//     fences the lease before each delete; the budget bounds it all; and
+//     with FullVisibility, Activity's global scope must read every region.
+//   - The tables are judged as without it: each region's in its own scope,
+//     the control region's in the global scope, after the residue. Only the
+//     control region's table holds the lease. A region's table closed before
+//     the global scope deletes that region's rows strands nothing, and the
+//     control region's table, which holds the tool's item, is kept while the
+//     lease is left (suspended, not taken), and closed last.
+//   - It needs a ControlRegion: without one there is no global scope, and
+//     Run tears nothing down, with a warning.
 //
 // # Integrating it (spawn, lagotto, calque)
 //
@@ -274,6 +307,9 @@
 //     nothing.
 //   - NoTeardown: the scopes the tool tears down itself (lagotto: every
 //     region, whose pollers own them, and the global scope).
+//   - AccountWideLease: calque sets it, since its one teardown lease, the
+//     global scope's, covers its regional queues and calque-nfs-sg too;
+//     spawn and lagotto, whose leases are per scope, leave it false.
 //   - Residue: lagotto passes its shared invoke role (and anything else that
 //     outlives its regional teardowns); spawn and calque pass what they share
 //     across scopes, or nothing.

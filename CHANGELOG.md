@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`lastmile.Options.AccountWideLease`** (libs#119): for a tool whose one teardown lease is account-wide (calque's). That lease is the global scope's and covers rows in every region. When the option is set, the global scope's plan is every row of the footprint, whatever its region and whether or not `Regions` lists it. This holds for a resume of a stale lease and for an idle teardown, in report mode and in reap mode. Before, the global scope planned only the global rows. A resume would then have finished calque's lease without the queues and `calque-nfs-sg` that an interrupted `calque teardown --mode reap` left behind.
+  - No region's scope plans, resumes or judges idle a teardown of its own, so no row is planned or deleted twice. A stale regional lease, which such a tool never takes, is reported and left alone. A region's item is still read for the residue check. With `FullVisibility`, `Activity` is called for the global scope only, and must read every region.
+  - Every existing rule holds for the one plan. A footprint with warnings claims nothing. One row anywhere that is in use, refused, failed, or whose delete cannot be probed claims nothing. `Execute` heartbeats and fences the lease before each delete, and the budget bounds it all. Each would-delete and delete has `Scope: "global"` and the row's own `Region`.
+  - Tables are judged as before. Each region's table is judged in its own scope. The control region's table is judged in the global scope after the residue, and closed last; it holds the lease's item, so it is kept while the lease is left.
+  - A row whose delete cannot be probed (`footprint.ErrNoProbe`, such as an SQS queue's) still claims nothing, including for a resume of the tool's own stale lease. So calque's last mile can now finish a teardown that left `calque-nfs-sg` and IAM behind, but not one that left a queue.
+  - It needs the lifecycle Client's `ControlRegion`. Without one, `Run` warns and tears nothing down. With the option unset, nothing changes.
+
 ## [0.65.0] - 2026-12-30
 
 ### Fixed
