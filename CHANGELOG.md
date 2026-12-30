@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [v0.68.0] - 2026-12-30
+## [0.68.0] - 2026-12-30
 
 ### Added
 
@@ -759,7 +759,8 @@ of this and earlier tags (`update`, `i18n`, `catalog`, `pricing` packages).
 
 ---
 
-[Unreleased]: https://github.com/spore-host/libs/compare/v0.67.0...HEAD
+[Unreleased]: https://github.com/spore-host/libs/compare/v0.68.0...HEAD
+[0.68.0]: https://github.com/spore-host/libs/compare/v0.67.0...v0.68.0
 [0.67.0]: https://github.com/spore-host/libs/compare/v0.66.0...v0.67.0
 [0.66.0]: https://github.com/spore-host/libs/compare/v0.65.0...v0.66.0
 [0.65.0]: https://github.com/spore-host/libs/compare/v0.64.0...v0.65.0
