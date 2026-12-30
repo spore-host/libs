@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/aws/smithy-go"
@@ -574,20 +575,50 @@ func firstWord(s string) string {
 // restoring the absence it judged, and a residue delete that did not
 // complete is tried again by the next run. It says why any of the residue is
 // left ("" for none), which keeps the control region's table (table).
-func (r *runner) residueReap(ctx context.Context, all []string) string {
+//
+// The tool's residue marker mk (libs#118; nil for none) is cleared under the
+// same lease, before its finish, once the residue is all removed: deleted
+// now, or gone (or kept for good) already. With only the marker to clear,
+// the lease is taken for it alone, and under it the residue is read again
+// (report mode: nothing is deleted that the finish check did not probe); one
+// that is back keeps the marker. A marker the caller may not clear
+// (lifecycle ProbeClearResidue) is left, and with nothing else to do no
+// lease is taken.
+func (r *runner) residueReap(ctx context.Context, all []string, mk *lifecycle.Residue) string {
 	o := &r.o
 	sc := lifecycle.ScopeGlobal
 	p, report := r.planned(ctx, sc, o.Residue)
 	if p == nil || report == nil {
 		return "its plan could not be made"
 	}
-	if report.Count(footprint.OutcomeWouldDelete) == 0 {
+	markerOnly := report.Count(footprint.OutcomeWouldDelete) == 0
+	if markerOnly {
 		r.reportRows(sc, p, report, "")
-		return residueLeftBy(report)
+		left := residueLeftBy(report)
+		if left != "" && mk != nil {
+			r.markerKept(mk, left)
+		}
+		if left != "" || mk == nil {
+			return left
+		}
 	}
 	if why := r.finishable(ctx, sc, p, report, false); why != "" {
+		if markerOnly {
+			r.notTaken(r.markerAction(mk, ""), sc, nil, nil, why)
+			return ""
+		}
 		r.notTaken(Action{}, sc, p, report, why)
 		return "not taken: " + why
+	}
+	if mk != nil {
+		if why := r.clearable(ctx); why != "" {
+			if markerOnly {
+				r.notTaken(r.markerAction(mk, ""), sc, nil, nil, why)
+				return ""
+			}
+			r.note("residue marker %s: not cleared this run: %s", lifecycle.ResidueKey(mk.Tool), why)
+			mk = nil
+		}
 	}
 	key := lifecycle.ItemKey(o.Tool, sc)
 	fence, err := call1(ctx, func() (lifecycle.Item, error) {
@@ -617,12 +648,18 @@ func (r *runner) residueReap(ctx context.Context, all []string) string {
 		r.endLease(sc, lease.Finish, "finished: the residue is needed again; the global item made to fence it is removed")
 		return "needed again: " + again
 	}
+	// Under the lease, the residue's plan: deleted, or, with only the
+	// marker to clear, read again (report mode, which heartbeats no lease).
+	mode, el, done := footprint.ModeReap, lease, "finished: the residue is removed"
+	if markerOnly {
+		mode, el, done = footprint.ModeReport, nil, "finished: the residue is gone"
+	}
 	var res *footprint.Result
 	d, _ := r.deleter()
 	wctx, cancel := r.underLease(ctx)
-	res, err = call1(wctx, func() (*footprint.Result, error) { return footprint.Execute(wctx, p, footprint.ModeReap, d, lease) })
+	res, err = call1(wctx, func() (*footprint.Result, error) { return footprint.Execute(wctx, p, mode, d, el) })
 	cancel()
-	if res != nil {
+	if res != nil && !markerOnly {
 		r.reapRows(sc, p, res)
 	}
 	switch {
@@ -630,11 +667,77 @@ func (r *runner) residueReap(ctx context.Context, all []string) string {
 		r.note("%s: the lease was taken over (%v); stopped, and left to its new holder", sc, err)
 		return "the global lease was taken over"
 	case complete(p, res) && err == nil:
-		r.endLease(sc, lease.Finish, "finished: the residue is removed")
+		if mk != nil {
+			r.clearMarker(ctx, lease, mk)
+		}
+		r.endLease(sc, lease.Finish, done)
 		return ""
+	case markerOnly:
+		back := notAllRemoved(res, err)
+		if res != nil {
+			back = backUnderLease(res)
+		}
+		r.note("residue marker %s kept: the residue is back under the lease (%s)", lifecycle.ResidueKey(mk.Tool), back)
+		r.endLease(sc, lease.Finish, "finished: the residue is back; the next run removes it")
+		return back
+	}
+	left := notAllRemoved(res, err)
+	if mk != nil {
+		r.markerKept(mk, left)
 	}
 	r.endLease(sc, lease.Finish, "finished: the residue is not all removed; the next run tries again")
-	return notAllRemoved(res, err)
+	return left
+}
+
+// backUnderLease names the residue's steps a report-mode read under the
+// lease found not gone (nor kept for good).
+func backUnderLease(res *footprint.Result) string {
+	var back []string
+	for _, a := range res.Actions {
+		switch a.Outcome {
+		case footprint.OutcomeGone, footprint.OutcomeKept:
+		default:
+			back = append(back, stepName(a))
+		}
+	}
+	return strings.Join(back, ", ")
+}
+
+// clearable is the finish check of a residue marker's clear: why the
+// caller may not make it, or cannot tell (lifecycle ProbeClearResidue),
+// or "" when it may. It writes nothing.
+func (r *runner) clearable(ctx context.Context) string {
+	_, err := call1(ctx, func() (struct{}, error) { return struct{}{}, r.o.Lifecycle.ProbeClearResidue(ctx, r.o.Tool) })
+	switch {
+	case err == nil:
+		return ""
+	case permission.Denied(err):
+		return "may not clear the residue marker: " + err.Error()
+	}
+	return "cannot tell whether it may clear the residue marker: " + err.Error()
+}
+
+// clearMarker clears the tool's residue marker mk, as read, under lease,
+// once the residue is gone: before the lease's end, and on the work's
+// context under the lease (underLease), so that the end keeps its reserve.
+// A marker written again since (a self-removal that left residue again), a
+// lease lost, or a clear that fails leaves the marker, and with it the
+// table, for the next run.
+func (r *runner) clearMarker(ctx context.Context, lease *lifecycle.Lease, mk *lifecycle.Residue) {
+	key := lifecycle.ResidueKey(mk.Tool)
+	lctx, cancel := r.underLease(ctx)
+	defer cancel()
+	_, err := tryLease(lctx, func(c context.Context) (struct{}, error) { return struct{}{}, lease.ClearResidue(c, *mk) })
+	switch {
+	case err == nil:
+		r.did(r.markerAction(mk, "the residue is gone"))
+	case errors.Is(err, lifecycle.ErrChanged):
+		r.note("residue marker %s kept: it was written again since it was read; the next run judges it again", key)
+	case errors.Is(err, lifecycle.ErrLeaseLost):
+		r.note("residue marker %s kept: the global lease was taken over before it was cleared", key)
+	default:
+		r.warn("residue marker %s not cleared (%v): it keeps the table that holds it, and the next run tries again", key, err)
+	}
 }
 
 // notAllRemoved says why a residue reap that did not complete left some of

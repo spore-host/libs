@@ -1378,11 +1378,12 @@ func TestDefaultStatePath(t *testing.T) {
 
 func TestActionString(t *testing.T) {
 	for a, want := range map[lastmile.Action]string{
-		{Kind: lastmile.KindResumeTeardown, Target: "tool#x#r", Detail: "stale"}: "resume teardown of tool#x#r (stale)",
-		{Kind: lastmile.KindIdleTeardown, Target: "tool#x#r"}:                    "claim and tear down tool#x#r",
-		{Kind: lastmile.KindDelete, Type: "AWS::IAM::Role", Target: "arn"}:       "delete AWS::IAM::Role arn",
-		{Kind: lastmile.KindCloseTable, Target: "t", Region: "r"}:                "close table t in r",
-		{Kind: "other", Target: "x"}:                                             "other x",
+		{Kind: lastmile.KindResumeTeardown, Target: "tool#x#r", Detail: "stale"}:  "resume teardown of tool#x#r (stale)",
+		{Kind: lastmile.KindIdleTeardown, Target: "tool#x#r"}:                     "claim and tear down tool#x#r",
+		{Kind: lastmile.KindDelete, Type: "AWS::IAM::Role", Target: "arn"}:        "delete AWS::IAM::Role arn",
+		{Kind: lastmile.KindCloseTable, Target: "t", Region: "r"}:                 "close table t in r",
+		{Kind: lastmile.KindClearResidueMarker, Target: "residue#x", Region: "r"}: "clear residue marker residue#x in r",
+		{Kind: "other", Target: "x"}:                                              "other x",
 	} {
 		if got := a.String(); got != want {
 			t.Errorf("String = %q, want %q", got, want)

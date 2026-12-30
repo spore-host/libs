@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Residue markers in the lifecycle table** (libs#118, part of): a tool that finishes its global item while some of its residue is still left records that with a marker item, `residue#<tool>`, so that no tool's `CloseTableIfEmpty` closes the control region's table (and with it the global lease the residue is removed under) first. spawn's self-hosted reaper is the first writer: its self-removal leaves its teardown schedule groups and invoke role behind its lease.
+  - `lifecycle.Client.MarkResidue(ctx, tool, resources)` writes or refreshes the marker; `lifecycle.Lease.FinishLeavingResidue(ctx, resources)` finishes a global lease and writes the marker in one transaction, and writes it alone if the lease was lost. `lifecycle.Client.GetResidue` reads it (`lifecycle.Residue`: `Tool`, `Since`, `MarkedAt`, `Owner`, `Token`, `Resources`). `lifecycle.Lease.ClearResidue` clears it under the tool's global lease, and `lifecycle.Client.ClearResidueIfUnchanged` without one (spawn's `reaper teardown`); both clear only the marker as read, so one written again since is kept (`lifecycle.ErrChanged`). `lifecycle.Client.ProbeClearResidue` checks, writing nothing, that the caller may clear it. `lifecycle.ResidueKey(tool)` is its key.
+  - A marker write is a transaction with the same `table#closing` guard as every lifecycle write: it is never written into a table being closed (`lifecycle.ErrTableClosing` after the wait), never creates a table (`lifecycle.ErrNoTable`), and a marker written before a close's count keeps the table.
+  - The marker carries none of a tool item's attributes (no tool, scope, state, lease, holds or marks). A consumer on any earlier libs version that lists or counts the table sees one more item, a zero `Item` that is not in use, holds nothing, and is idle for nothing; `Get`, `Observe`, `Claim`, `MarkActive`, `Finish` and the conditional writes never read or write it, so it survives the tool's re-activation and reads as nothing to resume or tear down.
+  - `lifecycle.Item.ResidueOf` names the marker's tool on an item `ListItems` returns; it is empty on every tool item.
+  - `lastmile.Run` clears the tool's marker under the global lease once `Options.Residue` is all gone, before the table check: after a residue reap deletes the last of it, or, when the footprint shows none left, with the lease taken for the marker alone and the residue read again under it (nothing deleted). It is reported and done as `lastmile.KindClearResidueMarker`. A marker written again since it was read, one the caller may not clear, or any of the residue left keeps the marker, and the table with it, with a note. `Result.Removed` and `Result.Notice` leave the marker out.
+
+### Changed
+
+- **A residue marker keeps a lifecycle table** (libs#118): `lifecycle.Client.ListItems` lists it, and `CloseTableIfEmpty` counts it, as both have always done for any item in the table. `lastmile.Run` notes whose marker keeps the control region's table (`spore-host-lifecycle in us-east-1 kept: it holds the residue marker of spawn: ...`), and counts tool items apart from markers in its other table notes.
+
 ## [0.66.0] - 2026-12-30
 
 ### Added

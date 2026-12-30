@@ -33,6 +33,13 @@
 // The sentinel, pk "table#closing", exists only while CloseTableIfEmpty is
 // deleting the table.
 //
+// The residue marker, pk "residue#<tool>", in the control region's table
+// only (libs#118, MarkResidue): written by a tool whose global teardown
+// leaves residue that its last mile removes under the global lease, and
+// removed once that residue is gone. It is no tool item (no tool, scope or
+// state: Item.ResidueOf in ListItems), and it keeps the table from every
+// CloseTableIfEmpty, so the lease the residue needs has somewhere to live.
+//
 // # Creators
 //
 // Every operation that creates resources (setup, deploy, watch, launch, pool
@@ -72,9 +79,10 @@
 //   - A Claim succeeds only when idleSince is at least grace old, and every
 //     MarkActive removes idleSince, so a Claim is always at least grace after
 //     the last MarkActive.
-//   - The table is never deleted while a tool item exists: every write that can
-//     create an item checks the sentinel in the same transaction, and
-//     CloseTableIfEmpty writes the sentinel before its consistent scan.
+//   - The table is never deleted while a tool item or a residue marker
+//     exists: every write that can create an item checks the sentinel in the
+//     same transaction, and CloseTableIfEmpty writes the sentinel before its
+//     consistent scan.
 //
 // It assumes that a creator creates its resources within the grace period of
 // its MarkActive (call MarkActive again before any later create), that a
